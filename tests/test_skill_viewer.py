@@ -128,20 +128,27 @@ class SkillViewerTest(unittest.TestCase):
         self.assertIn("Connect Skill Sources", rendered)
         self.assertIn("admin@julienmiquel.altostrat.com", rendered)
 
-        # Modern Web Guidance compliance checks
+        # Modern Web Guidance & v3 UI compliance checks
         self.assertIn('<meta name="color-scheme" content="light dark">', rendered)
         self.assertIn("overscroll-behavior: contain", rendered)
         self.assertIn("overflow: hidden;", rendered)
         self.assertIn('<dialog id="dlg-new-skill" closedby="any"', rendered)
         self.assertIn('<dialog id="dlg-sources" closedby="any"', rendered)
+        self.assertIn('<dialog id="dlg-publish" closedby="any"', rendered)
         self.assertIn("closedBy' in HTMLDialogElement.prototype", rendered)
         self.assertIn(":is(:user-invalid, .user-invalid-fallback)", rendered)
         self.assertIn("aria-live', 'polite'", rendered)
         self.assertIn("Clipboard copy denied by browser", rendered)
         self.assertIn("function validateDagAcyclicJS(", rendered)
+        self.assertIn("function compileMermaidSourceJS(", rendered)
+        self.assertIn("function renderCompiledMermaidSVG(", rendered)
         self.assertIn("function buildZipBlob(", rendered)
         self.assertIn("function startSimulation(", rendered)
         self.assertIn("function addEdgeWithCycleGuard(", rendered)
+        self.assertIn("function discoverGcpSources(", rendered)
+        self.assertIn('min="10" max="200"', rendered)
+        self.assertIn("sidebar-subfilters", rendered)
+        self.assertIn("emilkowalski/skills/tree/main/skills", rendered)
 
         if shutil.which("node"):
             scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", rendered)
@@ -419,6 +426,27 @@ class SkillViewerTest(unittest.TestCase):
                 with zipfile.ZipFile(io.BytesIO(zout), "r") as zf:
                     self.assertIn("on-the-fly-dag/SKILL.md", zf.namelist())
 
+                # 8b. Cloud publish endpoint blocks cyclic DAG with 422 before hitting GCP
+                st, raw = req(
+                    "POST",
+                    "/api/sources/publish",
+                    {
+                        "target": "agent_registry",
+                        "project": "sobi-1",
+                        "location": "global",
+                        "name": "bad-publish-dag",
+                        "description": "Cyclic test",
+                        "nodes": [{"id": "TRIG", "kind": "trigger"}, {"id": "A", "kind": "step"}, {"id": "B", "kind": "step"}],
+                        "edges": [
+                            {"from": "TRIG", "to": "A", "label": ""},
+                            {"from": "A", "to": "B", "label": ""},
+                            {"from": "B", "to": "A", "label": ""},
+                        ],
+                    },
+                )
+                self.assertEqual(st, 422)
+                self.assertIn("cycle", json.loads(raw)["error"].lower())
+
                 # 9. Delete cleanup
                 st, _ = req("DELETE", "/api/skill/studio-dag-alpha")
                 self.assertEqual(st, 200)
@@ -427,6 +455,37 @@ class SkillViewerTest(unittest.TestCase):
                 server.server_close()
                 app.PortalHandler.writable = False
                 app.PortalHandler.skills_dir = None
+
+    def test_v3_connectors_regional_routing_github_normalization_and_categories(self) -> None:
+        import connectors
+
+        self.assertEqual(connectors._discovery_engine_base("global"), "https://discoveryengine.googleapis.com/v1alpha")
+        self.assertEqual(connectors._discovery_engine_base("eu"), "https://eu-discoveryengine.googleapis.com/v1alpha")
+        self.assertEqual(connectors._discovery_engine_base("europe-west9"), "https://eu-discoveryengine.googleapis.com/v1alpha")
+        self.assertEqual(connectors._discovery_engine_base("us"), "https://us-discoveryengine.googleapis.com/v1alpha")
+        self.assertEqual(connectors._discovery_engine_base("us-central1"), "https://us-discoveryengine.googleapis.com/v1alpha")
+
+        _, gh_tree = connectors._normalize_github_url("https://github.com/emilkowalski/skills/tree/main/skills")
+        self.assertIsNotNone(gh_tree)
+        assert gh_tree is not None
+        self.assertEqual(gh_tree, {"owner": "emilkowalski", "repo": "skills", "branch": "main", "path": "skills"})
+
+        _, gh_root = connectors._normalize_github_url("https://github.com/emilkowalski/skills")
+        self.assertEqual(gh_root, {"owner": "emilkowalski", "repo": "skills", "branch": "", "path": ""})
+
+        self.assertEqual(connectors.classify_skill_category("animate-expo", "Animate Expo", "Spring animations for mobile UI"), "design-ui")
+        self.assertEqual(connectors.classify_skill_category("monthly-ebit-flash-close", "EBIT", "BigQuery ledger", ["bigquery_execute_sql_readonly"]), "bigquery")
+        self.assertEqual(connectors.classify_skill_category("fx-reconciliation", "FX", "Foreign exchange closing"), "finance")
+
+    def test_subskill_extraction_excludes_css_at_rules_and_npm_scopes(self) -> None:
+        css_and_ts_step = (
+            "Respect `@media (prefers-reduced-motion: reduce)` and avoid `@keyframes` jitter. "
+            "Use `@starting-style`, `@property`, `@layer`, and import `@base-ui/react` or `@radix-ui/dialog`. "
+            "Annotate Swift with `@MainActor`, `@Observable`, `@Sendable`, `@State`, `@available(iOS 17, *)`. "
+            "Contact user@example.com or delegate to `@fx-reconciliation`, `@choreograph`, and `audit-helper/SKILL.md`."
+        )
+        _, subskills = app.extract_tools_and_subskills(css_and_ts_step, set())
+        self.assertEqual(subskills, ["fx-reconciliation", "choreograph", "audit-helper"])
 
 
 if __name__ == "__main__":

@@ -1,13 +1,16 @@
-"""Zero-CDN client-side JavaScript engine for Google Cloud Skill Viewer & Acyclic DAG Studio.
+"""Zero-CDN client-side JavaScript engine for Google Cloud Skill Viewer & Acyclic DAG Studio v3.
 
 Includes:
   - Light/Dark 2-state theme controller (`dark-mode-toggle` compliant + cross-tab sync)
   - Kahn's topological sort + 3-color DFS Cycle Guard (`validateDagAcyclicJS`)
-  - Lossless English `SKILL.md` serializer & Mermaid generator
+  - Lossless English `SKILL.md` serializer & Mermaid source generator
+  - Pure-JS Zero-CDN Mermaid Flowchart Compiler & Visual SVG Renderer (TD & LR, subgraphs, classDef, sync to DAG)
+  - Enterprise Clustered Layered Dependency Graph (Sugiyama layers, barycenter crossing reduction, focus highlighting)
+  - 10%–200% Zoom Engine (native range slider with `modern-web-guidance` sync, Fit-to-View, presets, Ctrl/Cmd wheel)
   - Pure-JS CRC32 + PKZIP bundle builder (`buildZipBlob`)
-  - Interactive Light/Dark-aware inline SVG Acyclic DAG renderer & Dependency Graph
-  - Wave-by-Wave Dry-Run Simulator (parallel waves + IF/ELSE + Human Validation Gate)
-  - Multi-Source Connector Hub (Agent Registry, Skills Store, Local/Folder, Upload/DnD, GitHub URL)
+  - Interactive Wave-by-Wave Dry-Run Simulator (parallel waves + IF/ELSE + Transparent Human Validation Gate)
+  - Multi-Source Connector Hub (Agent Registry, Skills Store & GE, Recursive GitHub Repo, Local/Folder, Upload)
+  - Live GCP Locations/Engines Discovery & Cloud Publish / Update back to Agent Registry and Gemini Enterprise
 """
 
 PORTAL_JS = r"""
@@ -28,17 +31,34 @@ PORTAL_JS = r"""
       activeTab: 'flow', // 'flow' | 'studio' | 'audit' | 'deps' | 'code'
       selectedNodeId: null,
       sourceFilter: 'all',
+      subSourceFilter: 'all',
+      categoryFilter: 'all',
+      traitFilter: 'all', // 'all' | 'pass' | 'parallel' | 'hitl' | 'subskills'
       searchQuery: '',
-      zoom: 1,
+      zooms: { flow: 1.0, studio: 0.9, deps: 0.85, mermaid: 0.95 },
       dirtyIds: new Set(),
       undoStacks: {},
       redoStacks: {},
-      customPos: {}, // { [skillId]: { [nodeId]: {x, y} } }
-      sim: null, // { running, waveIdx, doneIds, activeIds, skippedIds, pausedKind, pausedNodeId, blocked, log }
+      customPos: {},
+      sim: null,
       newTemplateKey: 'parallel_dag',
       storeCatalogKey: 'gemini_enterprise',
+      publishTargetKey: 'agent_registry',
       activeConnTab: 'agent_registry',
       pendingDeleteId: null,
+      // Dependency graph state
+      depViewMode: 'clustered', // 'connected' | 'clustered'
+      depFocusId: null,
+      depSourceFilter: 'all',
+      depCategoryFilter: 'all',
+      depSearch: '',
+      depShowExternal: true,
+      // Mermaid compiler state
+      codeSubView: 'split', // 'split' | 'visual' | 'skillmd'
+      mermaidDir: 'TD', // 'TD' | 'LR'
+      mermaidDraftBySkill: {},
+      // Live GCP discovery cache by project
+      discoveredByProject: {},
     };
 
     const NODE_TYPES = {
@@ -52,6 +72,15 @@ PORTAL_JS = r"""
       hitl:      { label: 'Human Gate',       accent: '#E37400', tint: 'var(--tint-amber-bg)',  badge: 'HUMAN GATE' },
       guardrail: { label: 'Guardrail',        accent: '#475569', tint: 'var(--bg-subtle)',      badge: 'GUARDRAIL' },
       stop:      { label: 'Stop / Output',    accent: '#D93025', tint: 'var(--tint-red-bg)',    badge: 'OUTPUT' },
+    };
+
+    const SOURCE_ACCENTS = {
+      agent_registry: '#1A73E8',
+      skills_store:   '#7C3AED',
+      local:          '#137333',
+      github:         '#0284C7',
+      upload:         '#D97706',
+      external:       '#9333EA',
     };
 
     const TEMPLATES = [
@@ -136,19 +165,14 @@ PORTAL_JS = r"""
       const meta = document.querySelector('meta[name="color-scheme"]');
       const btn = document.getElementById('btn-theme-toggle');
       if (!meta || !btn) return;
-
       const getSystem = () => (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
       const getStored = () => {
         try {
           const v = localStorage.getItem('color-scheme');
           return v === 'light' || v === 'dark' ? v : null;
-        } catch (_) {
-          return null;
-        }
+        } catch (_) { return null; }
       };
-      const applyScheme = (stored) => {
-        meta.content = stored || 'light dark';
-      };
+      const applyScheme = (stored) => { meta.content = stored || 'light dark'; };
 
       btn.addEventListener('click', () => {
         const system = getSystem();
@@ -162,7 +186,7 @@ PORTAL_JS = r"""
           try { localStorage.removeItem('color-scheme'); } catch (_) {}
         }
         applyScheme(nextStored);
-        showToast('info', nextStored ? `Theme switched to ${nextStored} mode` : 'Theme reverted to system preference');
+        showToast('info', nextStored ? `Switched to ${nextStored} theme` : 'Theme set to system preference');
       });
 
       window.addEventListener('storage', (ev) => {
@@ -184,8 +208,7 @@ PORTAL_JS = r"""
     }
 
     function safeSetHTML(el, markup) {
-      if (!el) return;
-      el.innerHTML = markup;
+      if (el) el.innerHTML = markup;
     }
 
     function overallStatus(checks) {
@@ -201,13 +224,21 @@ PORTAL_JS = r"""
 
     function sourceMetaBadge(s) {
       const t = s.source_type || 'local';
-      const lbl = s.source_label || (
+      const lbl = s.sub_source || s.source_label || (
         t === 'agent_registry' ? 'Agent Registry' :
         t === 'skills_store' ? 'Skills Store' :
         t === 'upload' ? 'Uploaded' :
         t === 'github' ? 'GitHub' : 'Local'
       );
-      return `<span class="src-pill ${esc(t)}">${esc(lbl)}</span>`;
+      return `<span class="src-pill ${esc(t)}" title="${esc(lbl)}">${esc(lbl)}</span>`;
+    }
+
+    function clampZoom(z) {
+      return Math.max(0.10, Math.min(2.00, Math.round(z * 100) / 100));
+    }
+
+    function getZoom(key) {
+      return clampZoom(STATE.zooms[key] || 1.0);
     }
 
     /* ========= Acyclic DAG Engine (Kahn + 3-Color DFS) ========= */
@@ -334,12 +365,12 @@ PORTAL_JS = r"""
       };
     }
 
-    function renderMermaidClient(nodes, edges) {
+    function renderMermaidClient(nodes, edges, direction = 'TD') {
       const icons = {
         trigger: '⚡', tool: '🔧', subskill: '🧩', branch: '🔀',
         parallel: '⚡', merge: '🔗', hitl: '👤', guardrail: '🛡️', stop: '🛑', step: '•',
       };
-      const lines = ['flowchart TD'];
+      const lines = [`flowchart ${direction === 'LR' ? 'LR' : 'TD'}`];
       (nodes || []).forEach(n => {
         const id = n.id || 'N';
         const k = n.kind || 'step';
@@ -370,6 +401,353 @@ PORTAL_JS = r"""
         '    classDef stop fill:#fce8e6,stroke:#d93025,color:#a50e0e,stroke-width:2px;'
       );
       return lines.join('\n');
+    }
+
+    /* ========= Zero-CDN Mermaid Graph Compiler (Flowchart TD/LR/TB/BT/RL -> SVG) ========= */
+    function parseMermaidNodeToken(rawToken) {
+      let tok = String(rawToken || '').trim();
+      let cls = '';
+      const clsMatch = tok.match(/:::([A-Za-z0-9_-]+)\s*$/);
+      if (clsMatch) {
+        cls = clsMatch[1];
+        tok = tok.slice(0, clsMatch.index).trim();
+      }
+      const shapePatterns = [
+        { shape: 'stadium',    re: /^([A-Za-z0-9_-]+)\(\[([\s\S]+?)\]\)$/ },
+        { shape: 'circle',     re: /^([A-Za-z0-9_-]+)\(\(([\s\S]+?)\)\)$/ },
+        { shape: 'subroutine', re: /^([A-Za-z0-9_-]+)\[\[([\s\S]+?)\]\]$/ },
+        { shape: 'hexagon',    re: /^([A-Za-z0-9_-]+)\{\{([\s\S]+?)\}\}$/ },
+        { shape: 'diamond',    re: /^([A-Za-z0-9_-]+)\{([\s\S]+?)\}$/ },
+        { shape: 'round',      re: /^([A-Za-z0-9_-]+)\(([\s\S]+?)\)$/ },
+        { shape: 'rect',       re: /^([A-Za-z0-9_-]+)\[([\s\S]+?)\]$/ },
+      ];
+      for (const sp of shapePatterns) {
+        const m = tok.match(sp.re);
+        if (m) {
+          let label = m[2].trim();
+          if ((label.startsWith('"') && label.endsWith('"')) || (label.startsWith("'") && label.endsWith("'"))) {
+            label = label.slice(1, -1);
+          }
+          label = label.replace(/#lt;/g, '<').replace(/#gt;/g, '>').replace(/<br\s*\/?>/gi, ' ');
+          return { id: m[1], label, shape: sp.shape, cls };
+        }
+      }
+      const idOnly = tok.match(/^([A-Za-z0-9_-]+)$/);
+      if (idOnly) return { id: idOnly[1], label: null, shape: null, cls };
+      return null;
+    }
+
+    function compileMermaidSourceJS(sourceText, overrideDir = null) {
+      const lines = String(sourceText || '').split(/\r?\n/);
+      let direction = 'TD';
+      const nodesById = {};
+      const nodeOrder = [];
+      const edges = [];
+      const classDefs = {};
+      const subgraphs = [];
+      const subgraphStack = [];
+      const errors = [];
+
+      const ensureNode = (parsed, sgName) => {
+        if (!parsed || !parsed.id) return null;
+        let n = nodesById[parsed.id];
+        if (!n) {
+          n = {
+            id: parsed.id,
+            label: parsed.label || parsed.id,
+            shape: parsed.shape || 'rect',
+            cls: parsed.cls || '',
+            subgraph: sgName || '',
+          };
+          nodesById[parsed.id] = n;
+          nodeOrder.push(parsed.id);
+        } else {
+          if (parsed.label) n.label = parsed.label;
+          if (parsed.shape) n.shape = parsed.shape;
+          if (parsed.cls) n.cls = parsed.cls;
+          if (sgName && !n.subgraph) n.subgraph = sgName;
+        }
+        return n;
+      };
+
+      const edgeRe = /\s*(?:--\|([^|]+)\|-->|-->\|([^|]+)\||-\.->\|([^|]+)\||==>\|([^|]+)\||--\s+([^->\n]+?)\s+-->|-->|-\.->|==>|---)\s*/g;
+
+      lines.forEach((rawLine, lineIdx) => {
+        const stripped = rawLine.replace(/%%.*$/, '').trim();
+        if (!stripped) return;
+
+        // Header line: flowchart TD / graph LR
+        const mHdr = stripped.match(/^(?:flowchart|graph)\s+(TD|TB|LR|RL|BT)\b/i);
+        if (mHdr) {
+          direction = mHdr[1].toUpperCase();
+          return;
+        }
+
+        // Subgraph open/close
+        const mSg = stripped.match(/^subgraph\s+(?:([A-Za-z0-9_-]+)\s*\[([^\]]+)\]|(.+))$/i);
+        if (mSg) {
+          const sgTitle = (mSg[2] || mSg[3] || mSg[1] || 'Group').trim().replace(/^["']|["']$/g, '');
+          subgraphStack.push(sgTitle);
+          if (!subgraphs.includes(sgTitle)) subgraphs.push(sgTitle);
+          return;
+        }
+        if (/^end$/i.test(stripped)) {
+          subgraphStack.pop();
+          return;
+        }
+
+        // classDef name prop:val,prop:val;
+        const mCd = stripped.match(/^classDef\s+([A-Za-z0-9_-]+)\s+(.+?);?$/i);
+        if (mCd) {
+          const styleMap = {};
+          mCd[2].split(',').forEach(part => {
+            const kv = part.split(':');
+            if (kv.length >= 2) styleMap[kv[0].trim().toLowerCase()] = kv.slice(1).join(':').trim();
+          });
+          classDefs[mCd[1]] = styleMap;
+          return;
+        }
+
+        // class A,B className
+        const mCl = stripped.match(/^class\s+([A-Za-z0-9_,\s-]+)\s+([A-Za-z0-9_-]+);?$/i);
+        if (mCl) {
+          const cname = mCl[2];
+          mCl[1].split(',').map(x => x.trim()).filter(Boolean).forEach(id => {
+            if (nodesById[id]) nodesById[id].cls = cname;
+          });
+          return;
+        }
+        if (/^(?:style|linkStyle|click)\s+/i.test(stripped)) return;
+
+        const curSg = subgraphStack.length ? subgraphStack[subgraphStack.length - 1] : '';
+
+        // Edge chain parsing: supports A --> B --> C, A & B -->|"lbl"| C, dashed -.->, thick ==>
+        edgeRe.lastIndex = 0;
+        const matches = [];
+        let mm;
+        while ((mm = edgeRe.exec(stripped)) !== null) {
+          matches.push({
+            index: mm.index,
+            end: mm.index + mm[0].length,
+            raw: mm[0].trim(),
+            label: (mm[1] || mm[2] || mm[3] || mm[4] || mm[5] || '').trim().replace(/^["']|["']$/g, ''),
+          });
+        }
+
+        if (matches.length) {
+          const segments = [];
+          let cursor = 0;
+          matches.forEach(m => {
+            segments.push(stripped.slice(cursor, m.index).trim());
+            cursor = m.end;
+          });
+          segments.push(stripped.slice(cursor).trim());
+
+          for (let i = 0; i < matches.length; i++) {
+            const leftParts = segments[i].split('&').map(x => x.trim()).filter(Boolean);
+            const rightParts = segments[i + 1].split('&').map(x => x.trim()).filter(Boolean);
+            const isDashed = matches[i].raw.includes('-.');
+            const isThick = matches[i].raw.includes('==');
+            leftParts.forEach(lp => {
+              const ln = ensureNode(parseMermaidNodeToken(lp), curSg);
+              rightParts.forEach(rp => {
+                const rn = ensureNode(parseMermaidNodeToken(rp), curSg);
+                if (ln && rn) {
+                  edges.push({
+                    from: ln.id,
+                    to: rn.id,
+                    label: matches[i].label,
+                    dashed: isDashed,
+                    thick: isThick,
+                  });
+                }
+              });
+            });
+          }
+          return;
+        }
+
+        // Standalone node declaration
+        const standalone = parseMermaidNodeToken(stripped.replace(/;$/, ''));
+        if (standalone) {
+          ensureNode(standalone, curSg);
+        } else {
+          errors.push(`Line ${lineIdx + 1}: unrecognized syntax "${stripped.slice(0, 60)}"`);
+        }
+      });
+
+      const finalDir = overrideDir || (direction === 'LR' || direction === 'RL' ? 'LR' : 'TD');
+      const nodes = nodeOrder.map(id => {
+        const n = nodesById[id];
+        const inferredKind =
+          n.cls && NODE_TYPES[n.cls] ? n.cls :
+          n.shape === 'stadium' ? 'trigger' :
+          n.shape === 'diamond' ? 'branch' :
+          n.shape === 'hexagon' ? 'parallel' :
+          n.shape === 'circle' ? 'merge' :
+          n.shape === 'subroutine' ? 'subskill' : 'step';
+        return Object.assign({}, n, { kind: inferredKind, phase: n.subgraph || 'Mermaid Compiled' });
+      });
+      const dag = validateDagAcyclicJS(nodes, edges);
+      return { direction: finalDir, nodes, edges, classDefs, subgraphs, dag, errors };
+    }
+
+    function renderCompiledMermaidSVG(compiled, zoom = 0.95) {
+      const { direction, nodes, edges, classDefs, dag } = compiled;
+      if (!nodes.length) {
+        return `<svg viewBox="0 0 420 140" width="420" height="140"><text x="210" y="75" text-anchor="middle" fill="var(--text-dim)" font-size="13">No Mermaid nodes compiled. Check syntax on the right.</text></svg>`;
+      }
+      const isLR = direction === 'LR';
+      const nodeW = isLR ? 196 : 216;
+      const nodeH = isLR ? 64 : 62;
+      const gapX = isLR ? 68 : 28;
+      const gapY = isLR ? 26 : 52;
+      const pad = 34;
+
+      const waves = dag.waves && dag.waves.length ? dag.waves : [nodes.map(n => n.id)];
+      const maxPerWave = Math.max(1, ...waves.map(w => w.length));
+      const pos = {};
+      const byId = {};
+      nodes.forEach(n => { byId[n.id] = n; });
+
+      if (isLR) {
+        const totalH = maxPerWave * nodeH + (maxPerWave - 1) * gapY;
+        waves.forEach((wIds, wIdx) => {
+          const x = pad + wIdx * (nodeW + gapX);
+          const colH = wIds.length * nodeH + (wIds.length - 1) * gapY;
+          const startY = pad + (totalH - colH) / 2;
+          wIds.forEach((id, rIdx) => {
+            pos[id] = { x, y: startY + rIdx * (nodeH + gapY), w: nodeW, h: nodeH };
+          });
+        });
+      } else {
+        const totalW = maxPerWave * nodeW + (maxPerWave - 1) * gapX;
+        waves.forEach((wIds, wIdx) => {
+          const y = pad + wIdx * (nodeH + gapY);
+          const rowW = wIds.length * nodeW + (wIds.length - 1) * gapX;
+          const startX = pad + (totalW - rowW) / 2;
+          wIds.forEach((id, cIdx) => {
+            pos[id] = { x: startX + cIdx * (nodeW + gapX), y, w: nodeW, h: nodeH };
+          });
+        });
+      }
+
+      const svgW = Math.max(440, Math.round(Object.values(pos).reduce((m, p) => Math.max(m, p.x + p.w), 0) + pad));
+      const svgH = Math.max(220, Math.round(Object.values(pos).reduce((m, p) => Math.max(m, p.y + p.h), 0) + pad));
+      const renderW = Math.max(60, Math.round(svgW * zoom));
+      const renderH = Math.max(40, Math.round(svgH * zoom));
+
+      const cycleSet = new Set();
+      (dag.cycles || []).forEach(c => c.forEach(id => cycleSet.add(id)));
+
+      let svg = `<svg id="mermaid-compiled-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${svgW} ${svgH}" data-vb-w="${svgW}" data-vb-h="${svgH}" style="width:${renderW}px;height:${renderH}px;max-width:none;">`;
+      svg += `<defs>
+        <marker id="mmd-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--border-strong)"/>
+        </marker>
+        <marker id="mmd-arr-yes" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#10B981"/>
+        </marker>
+        <marker id="mmd-arr-err" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#EF4444"/>
+        </marker>
+      </defs>`;
+
+      // Subgraph translucent containers
+      const sgGroups = {};
+      nodes.forEach(n => {
+        if (!n.subgraph || !pos[n.id]) return;
+        if (!sgGroups[n.subgraph]) sgGroups[n.subgraph] = [];
+        sgGroups[n.subgraph].push(pos[n.id]);
+      });
+      Object.entries(sgGroups).forEach(([title, boxes]) => {
+        const minX = Math.min(...boxes.map(b => b.x)) - 14;
+        const minY = Math.min(...boxes.map(b => b.y)) - 24;
+        const maxX = Math.max(...boxes.map(b => b.x + b.w)) + 14;
+        const maxY = Math.max(...boxes.map(b => b.y + b.h)) + 12;
+        svg += `<rect class="dep-cluster-box" x="${minX}" y="${minY}" width="${maxX - minX}" height="${maxY - minY}" rx="12"/>`;
+        svg += `<text x="${minX + 10}" y="${minY + 15}" font-size="10.5" font-weight="700" fill="var(--text-dim)">${esc(title)}</text>`;
+      });
+
+      // Edges
+      edges.forEach(e => {
+        const a = pos[e.from], b = pos[e.to];
+        if (!a || !b) return;
+        const x1 = isLR ? a.x + a.w : a.x + a.w / 2;
+        const y1 = isLR ? a.y + a.h / 2 : a.y + a.h;
+        const x2 = isLR ? b.x : b.x + b.w / 2;
+        const y2 = isLR ? b.y + b.h / 2 : b.y;
+
+        let d;
+        if (isLR) {
+          const dx = Math.max(28, Math.abs(x2 - x1) * 0.45);
+          d = x2 >= x1
+            ? `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+            : `M ${x1} ${y1} C ${x1 + 40} ${y1 - 65}, ${x2 - 40} ${y2 - 65}, ${x2} ${y2}`;
+        } else {
+          const dy = Math.max(24, Math.abs(y2 - y1) * 0.48);
+          d = y2 >= y1
+            ? `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`
+            : `M ${x1} ${a.y + a.h / 2} C ${x1 + 110} ${a.y - 30}, ${x2 + 110} ${b.y - 30}, ${x2} ${b.y}`;
+        }
+
+        const up = String(e.label || '').toUpperCase();
+        const isCyc = cycleSet.has(e.from) && cycleSet.has(e.to) && (isLR ? x2 <= x1 : y2 <= y1);
+        const stroke = isCyc ? '#EF4444' : (up === 'YES' || up === 'OUI') ? '#10B981' : 'var(--border-strong)';
+        const marker = isCyc ? 'url(#mmd-arr-err)' : (up === 'YES' || up === 'OUI') ? 'url(#mmd-arr-yes)' : 'url(#mmd-arr)';
+        const dash = isCyc || e.dashed ? 'stroke-dasharray="5 4"' : '';
+        svg += `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${e.thick ? 3 : 1.9}" ${dash} marker-end="${marker}"/>`;
+
+        if (e.label) {
+          const mx = (x1 + x2) / 2;
+          const my = (y1 + y2) / 2;
+          const bw = Math.max(38, e.label.length * 6.8 + 14);
+          svg += `<rect x="${mx - bw / 2}" y="${my - 9.5}" width="${bw}" height="19" rx="9.5" fill="var(--bg-card)" stroke="${stroke}" stroke-width="1.2"/>`;
+          svg += `<text x="${mx}" y="${my + 3.5}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${stroke}">${esc(e.label)}</text>`;
+        }
+      });
+
+      // Mermaid Shapes
+      nodes.forEach(n => {
+        const p = pos[n.id];
+        if (!p) return;
+        const cd = (n.cls && classDefs[n.cls]) ? classDefs[n.cls] : null;
+        const meta = NODE_TYPES[n.kind] || NODE_TYPES.step;
+        const fill = cd && cd.fill ? cd.fill : 'var(--bg-card)';
+        const stroke = cycleSet.has(n.id) ? '#EF4444' : (cd && cd.stroke ? cd.stroke : meta.accent);
+        const txtColor = cd && cd.color ? cd.color : 'var(--text-main)';
+        const dash = cd && cd['stroke-dasharray'] ? `stroke-dasharray="${esc(cd['stroke-dasharray'])}"` : '';
+        const sw = cd && cd['stroke-width'] ? parseFloat(cd['stroke-width']) || 1.8 : 1.8;
+
+        svg += `<g transform="translate(${p.x},${p.y})">`;
+        if (n.shape === 'stadium') {
+          svg += `<rect width="${p.w}" height="${p.h}" rx="${p.h / 2}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" ${dash}/>`;
+        } else if (n.shape === 'diamond') {
+          svg += `<polygon points="${p.w / 2},0 ${p.w},${p.h / 2} ${p.w / 2},${p.h} 0,${p.h / 2}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" ${dash}/>`;
+        } else if (n.shape === 'hexagon') {
+          svg += `<polygon points="16,0 ${p.w - 16},0 ${p.w},${p.h / 2} ${p.w - 16},${p.h} 16,${p.h} 0,${p.h / 2}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" ${dash}/>`;
+        } else if (n.shape === 'circle') {
+          svg += `<rect width="${p.w}" height="${p.h}" rx="28" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" ${dash}/>`;
+          svg += `<rect x="4" y="4" width="${p.w - 8}" height="${p.h - 8}" rx="24" fill="none" stroke="${stroke}" stroke-opacity="0.35" stroke-width="1"/>`;
+        } else if (n.shape === 'subroutine') {
+          svg += `<rect width="${p.w}" height="${p.h}" rx="8" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" ${dash}/>`;
+          svg += `<line x1="10" y1="0" x2="10" y2="${p.h}" stroke="${stroke}" stroke-width="1.4"/>`;
+          svg += `<line x1="${p.w - 10}" y1="0" x2="${p.w - 10}" y2="${p.h}" stroke="${stroke}" stroke-width="1.4"/>`;
+        } else {
+          svg += `<rect width="${p.w}" height="${p.h}" rx="${n.shape === 'round' ? 14 : 9}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" ${dash}/>`;
+        }
+
+        const lines = wrapSvgLines(n.label || n.id, n.shape === 'diamond' ? 20 : 25, 2);
+        const startY = lines.length === 1 ? p.h / 2 + 4 : p.h / 2 - 4;
+        lines.forEach((ln, li) => {
+          svg += `<text x="${p.w / 2}" y="${startY + li * 14}" text-anchor="middle" font-size="11" font-weight="600" fill="${txtColor}">${esc(ln)}</text>`;
+        });
+        svg += `<text x="${p.w - 10}" y="13" text-anchor="end" font-size="8.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="${txtColor}" opacity="0.65">${esc(n.id)}</text>`;
+        svg += `</g>`;
+      });
+
+      svg += '</svg>';
+      return svg;
     }
 
     function yamlQuoteJS(v) {
@@ -464,7 +842,8 @@ PORTAL_JS = r"""
       const wf = s.workflow;
       const dag = validateDagAcyclicJS(wf.nodes, wf.edges);
       wf.dag = dag;
-      wf.mermaid = renderMermaidClient(wf.nodes, wf.edges);
+      wf.mermaid = renderMermaidClient(wf.nodes, wf.edges, STATE.mermaidDir);
+      delete STATE.mermaidDraftBySkill[s.id];
       const toolSet = new Set(s.allowed_tools || []);
       const subSet = new Set();
       let toolsCnt = 0, brCnt = 0, hitlCnt = 0, guardCnt = 0, parCnt = 0, merCnt = 0;
@@ -564,10 +943,10 @@ PORTAL_JS = r"""
       el.setAttribute('aria-live', 'polite');
       el.textContent = text;
       stack.appendChild(el);
-      setTimeout(() => { el.remove(); }, 4600);
+      setTimeout(() => { el.remove(); }, 4800);
     }
 
-    /* ========= Pure-JS PKZIP Builder (Zero-CDN Offline Export) ========= */
+    /* ========= Pure-JS PKZIP Builder ========= */
     function crc32Bytes(u8) {
       let crc = 0xFFFFFFFF;
       for (let i = 0; i < u8.length; i++) {
@@ -635,6 +1014,107 @@ PORTAL_JS = r"""
       setTimeout(() => URL.revokeObjectURL(url), 1200);
     }
 
+    /* ========= Floating Zoom HUD (10% - 200% + Fit + Slider) ========= */
+    function renderZoomHudHtml(zoomKey) {
+      const pct = Math.round(getZoom(zoomKey) * 100);
+      return `<div class="zoom-hud" data-zoom-hud="${esc(zoomKey)}" role="group" aria-label="Canvas zoom controls">
+        <button type="button" class="btn-ghost btn-xs" data-z-step="${esc(zoomKey)}" data-dir="-1" title="Zoom out (down to 10%)">−</button>
+        <input type="range" class="zoom-slider" data-z-slider="${esc(zoomKey)}" min="10" max="200" step="5" value="${pct}" aria-label="Zoom percentage" aria-valuetext="${pct}%">
+        <button type="button" class="btn-ghost btn-xs" data-z-step="${esc(zoomKey)}" data-dir="1" title="Zoom in (up to 200%)">+</button>
+        <span class="zoom-hud-pct" data-z-pct="${esc(zoomKey)}">${pct}%</span>
+        <span style="width:1px;height:14px;background:var(--border);"></span>
+        <button type="button" class="zoom-preset-btn ${pct === 10 ? 'active' : ''}" data-z-set="${esc(zoomKey)}" data-val="0.10">10%</button>
+        <button type="button" class="zoom-preset-btn ${pct === 25 ? 'active' : ''}" data-z-set="${esc(zoomKey)}" data-val="0.25">25%</button>
+        <button type="button" class="zoom-preset-btn ${pct === 50 ? 'active' : ''}" data-z-set="${esc(zoomKey)}" data-val="0.50">50%</button>
+        <button type="button" class="zoom-preset-btn ${pct === 100 ? 'active' : ''}" data-z-set="${esc(zoomKey)}" data-val="1.00">100%</button>
+        <button type="button" class="zoom-preset-btn" data-z-fit="${esc(zoomKey)}" title="Fit diagram to viewport">Fit</button>
+      </div>`;
+    }
+
+    function syncZoomSliderUI(slider, pct) {
+      if (!slider) return;
+      slider.value = String(pct);
+      slider.style.setProperty('--attr-min', slider.min || '10');
+      slider.style.setProperty('--attr-max', slider.max || '200');
+      slider.style.setProperty('--control-value', String(pct));
+      slider.setAttribute('aria-valuetext', `${pct}%`);
+    }
+
+    function applyZoomLive(root, zoomKey, nextZoom) {
+      const z = clampZoom(nextZoom);
+      STATE.zooms[zoomKey] = z;
+      const pct = Math.round(z * 100);
+      const shell = root.querySelector(`[data-canvas-shell="${zoomKey}"]`);
+      const svg = shell ? shell.querySelector('svg[data-vb-w]') : null;
+      if (svg) {
+        const vbW = Number(svg.dataset.vbW) || 700;
+        const vbH = Number(svg.dataset.vbH) || 400;
+        svg.style.width = `${Math.max(60, Math.round(vbW * z))}px`;
+        svg.style.height = `${Math.max(40, Math.round(vbH * z))}px`;
+      }
+      const hud = root.querySelector(`[data-zoom-hud="${zoomKey}"]`);
+      if (hud) {
+        const pctEl = hud.querySelector(`[data-z-pct="${zoomKey}"]`);
+        if (pctEl) pctEl.textContent = `${pct}%`;
+        syncZoomSliderUI(hud.querySelector(`[data-z-slider="${zoomKey}"]`), pct);
+        hud.querySelectorAll('[data-z-set]').forEach(b => {
+          b.classList.toggle('active', Math.round(Number(b.dataset.val) * 100) === pct);
+        });
+      }
+    }
+
+    function wireZoomControls(root) {
+      root.querySelectorAll('[data-z-slider]').forEach(sl => {
+        const key = sl.dataset.zSlider;
+        syncZoomSliderUI(sl, Math.round(getZoom(key) * 100));
+        sl.addEventListener('input', () => {
+          applyZoomLive(root, key, Number(sl.value) / 100);
+        });
+      });
+      root.querySelectorAll('[data-z-step]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const key = btn.dataset.zStep;
+          const dir = Number(btn.dataset.dir);
+          const cur = getZoom(key);
+          const step = (cur < 0.50 || (cur === 0.50 && dir < 0)) ? 0.05 : 0.15;
+          applyZoomLive(root, key, cur + dir * step);
+        });
+      });
+      root.querySelectorAll('[data-z-set]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          applyZoomLive(root, btn.dataset.zSet, Number(btn.dataset.val));
+        });
+      });
+      root.querySelectorAll('[data-z-fit]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const key = btn.dataset.zFit;
+          const shell = root.querySelector(`[data-canvas-shell="${key}"]`);
+          const box = shell ? shell.querySelector('.svg-canvas-box') : null;
+          const svg = shell ? shell.querySelector('svg[data-vb-w]') : null;
+          if (!box || !svg) return;
+          const vbW = Number(svg.dataset.vbW) || 700;
+          const vbH = Number(svg.dataset.vbH) || 400;
+          const availW = Math.max(180, box.clientWidth - 40);
+          const availH = Math.max(180, box.clientHeight - 84);
+          const fit = Math.min(availW / vbW, availH / vbH, 1.25);
+          applyZoomLive(root, key, clampZoom(fit));
+        });
+      });
+      // Ctrl / Cmd + Wheel smooth zoom on every canvas shell
+      root.querySelectorAll('[data-canvas-shell]').forEach(shell => {
+        const key = shell.dataset.canvasShell;
+        const box = shell.querySelector('.svg-canvas-box');
+        if (!box) return;
+        box.addEventListener('wheel', (ev) => {
+          if (!ev.ctrlKey && !ev.metaKey) return;
+          ev.preventDefault();
+          const cur = getZoom(key);
+          const delta = ev.deltaY > 0 ? -0.08 : 0.08;
+          applyZoomLive(root, key, cur + delta);
+        }, { passive: false });
+      });
+    }
+
     /* ========= Zero-CDN Inline SVG Acyclic DAG Renderer ========= */
     function nodeIconMarkup(kind, tx, ty, color) {
       const icons = {
@@ -677,16 +1157,18 @@ PORTAL_JS = r"""
       const edges = wf.edges || [];
       const dag = wf.dag || validateDagAcyclicJS(nodes, edges);
       const skillId = opts.skillId || '';
+      const zoomKey = opts.zoomKey || 'flow';
+      const zoom = getZoom(zoomKey);
       const custom = (STATE.customPos[skillId] || {});
       const sim = STATE.sim;
 
       const nodeW = 226;
-      const nodeH = 86;
+      const nodeH = 84;
       const colGap = 22;
-      const rowGap = 46;
-      const leftGutter = 98;
+      const rowGap = 44;
+      const leftGutter = 96;
       const rightPad = 24;
-      const padY = 26;
+      const padY = 24;
 
       const waves = dag.waves && dag.waves.length ? dag.waves : [nodes.map(n => n.id)];
       const maxCols = Math.max(1, ...waves.map(w => w.length));
@@ -703,63 +1185,56 @@ PORTAL_JS = r"""
         const availW = totalW - leftGutter - rightPad;
         const startX = leftGutter + Math.max(0, (availW - rowW) / 2);
         wIds.forEach((id, cIdx) => {
-          if (custom[id]) {
-            pos[id] = { x: custom[id].x, y: custom[id].y, w: nodeW, h: nodeH };
-          } else {
-            pos[id] = { x: startX + cIdx * (nodeW + colGap), y, w: nodeW, h: nodeH };
-          }
+          if (custom[id]) pos[id] = { x: custom[id].x, y: custom[id].y, w: nodeW, h: nodeH };
+          else pos[id] = { x: startX + cIdx * (nodeW + colGap), y, w: nodeW, h: nodeH };
         });
-        waveBands.push({ wIdx, y: y - 12, h: nodeH + 24, count: wIds.length });
+        waveBands.push({ wIdx, y: y - 11, h: nodeH + 22, count: wIds.length });
       });
 
-      const maxY = Object.values(pos).reduce((m, p) => Math.max(m, p.y + p.h), 300);
+      const maxY = Object.values(pos).reduce((m, p) => Math.max(m, p.y + p.h), 260);
       const maxX = Object.values(pos).reduce((m, p) => Math.max(m, p.x + p.w), totalW - rightPad);
-      const svgW = Math.max(totalW, maxX + rightPad);
-      const svgH = maxY + 34;
+      const svgW = Math.round(Math.max(totalW, maxX + rightPad));
+      const svgH = Math.round(maxY + 32);
+      const renderW = Math.max(66, Math.round(svgW * zoom));
+      const renderH = Math.max(40, Math.round(svgH * zoom));
 
       const cycleSet = new Set();
       (dag.cycles || []).forEach(c => c.forEach(id => cycleSet.add(id)));
 
-      const widthCss = `${Math.round(STATE.zoom * 100)}%`;
-      let out = `<svg id="dag-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${svgW} ${svgH}" style="width:${widthCss};height:auto;max-width:none;">`;
+      let out = `<svg id="dag-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${svgW} ${svgH}" data-vb-w="${svgW}" data-vb-h="${svgH}" style="width:${renderW}px;height:${renderH}px;max-width:none;">`;
       out += `<defs>
-        <marker id="arr-def" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <marker id="arr-def" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
           <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="var(--border-strong)"/>
         </marker>
-        <marker id="arr-yes" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <marker id="arr-yes" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
           <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#10B981"/>
         </marker>
-        <marker id="arr-else" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <marker id="arr-else" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
           <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#64748B"/>
         </marker>
-        <marker id="arr-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <marker id="arr-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
           <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#EF4444"/>
         </marker>
       </defs>`;
 
-      // Topological Wave Swimlane Bands
       waveBands.forEach(wb => {
         const isParallel = wb.count >= 2;
         out += `<rect class="phase-band" x="10" y="${wb.y}" width="${svgW - 20}" height="${wb.h}" rx="11"/>`;
-        out += `<text x="20" y="${wb.y + 21}" font-size="10" font-weight="700" fill="var(--text-dim)" letter-spacing="0.06em">WAVE ${wb.wIdx}</text>`;
+        out += `<text x="20" y="${wb.y + 20}" font-size="9.5" font-weight="700" fill="var(--text-dim)" letter-spacing="0.06em">WAVE ${wb.wIdx}</text>`;
         if (isParallel) {
-          out += `<rect x="18" y="${wb.y + 28}" width="72" height="18" rx="9" fill="var(--tint-cyan-bg)" stroke="var(--tint-cyan-bd)"/>`;
-          out += `<text x="54" y="${wb.y + 40}" text-anchor="middle" font-size="9" font-weight="700" fill="var(--gcp-cyan)">×${wb.count} PARALLEL</text>`;
+          out += `<rect x="18" y="${wb.y + 27}" width="70" height="17" rx="8.5" fill="var(--tint-cyan-bg)" stroke="var(--tint-cyan-bd)"/>`;
+          out += `<text x="53" y="${wb.y + 39}" text-anchor="middle" font-size="8.8" font-weight="700" fill="var(--gcp-cyan)">×${wb.count} PARALLEL</text>`;
         } else if (wb.wIdx === 0) {
-          out += `<text x="20" y="${wb.y + 36}" font-size="9" font-weight="600" fill="var(--text-dim)">ENTRY</text>`;
+          out += `<text x="20" y="${wb.y + 34}" font-size="8.8" font-weight="600" fill="var(--text-dim)">ENTRY</text>`;
         }
       });
 
-      // Smooth Cubic Bézier Edges
       edges.forEach((e, idx) => {
-        const a = pos[e.from];
-        const b = pos[e.to];
+        const a = pos[e.from], b = pos[e.to];
         if (!a || !b) return;
-        const x1 = a.x + a.w / 2;
-        const y1 = a.y + a.h;
-        const x2 = b.x + b.w / 2;
-        const y2 = b.y;
-        const dy = Math.max(24, Math.abs(y2 - y1) * 0.48);
+        const x1 = a.x + a.w / 2, y1 = a.y + a.h;
+        const x2 = b.x + b.w / 2, y2 = b.y;
+        const dy = Math.max(22, Math.abs(y2 - y1) * 0.48);
         const d = y2 >= y1
           ? `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`
           : `M ${x1} ${a.y + a.h / 2} C ${x1 + 120} ${a.y - 36}, ${x2 + 120} ${b.y - 36}, ${x2} ${b.y}`;
@@ -776,18 +1251,16 @@ PORTAL_JS = r"""
           : (upper === 'ELSE' || upper === 'SINON') ? 'url(#arr-else)'
           : 'url(#arr-def)';
 
-        out += `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${isCycleEdge ? 2.6 : 2}" ${isCycleEdge ? 'stroke-dasharray="6 4"' : ''} marker-end="${marker}" data-edge-idx="${idx}"/>`;
+        out += `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${isCycleEdge ? 2.6 : 1.9}" ${isCycleEdge ? 'stroke-dasharray="6 4"' : ''} marker-end="${marker}" data-edge-idx="${idx}"/>`;
         if (lbl) {
-          const mx = (x1 + x2) / 2;
-          const my = (y1 + y2) / 2;
-          const bw = Math.max(40, lbl.length * 7.2 + 14);
+          const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+          const bw = Math.max(38, lbl.length * 7 + 14);
           const bgFill = (upper === 'YES' || upper === 'OUI') ? 'var(--tint-green-bg)' : 'var(--bg-card)';
-          out += `<rect x="${mx - bw / 2}" y="${my - 10}" width="${bw}" height="19" rx="9.5" fill="${bgFill}" stroke="${stroke}" stroke-width="1.2"/>`;
+          out += `<rect x="${mx - bw / 2}" y="${my - 9.5}" width="${bw}" height="19" rx="9.5" fill="${bgFill}" stroke="${stroke}" stroke-width="1.2"/>`;
           out += `<text x="${mx}" y="${my + 3}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${stroke}">${esc(lbl)}</text>`;
         }
       });
 
-      // Elevated Node Cards
       nodes.forEach(n => {
         const p = pos[n.id];
         if (!p) return;
@@ -804,17 +1277,17 @@ PORTAL_JS = r"""
         const outChip = n.output_var ? `→ ${n.output_var}` : (n.kind === 'merge' && n.join_policy ? `JOIN ${n.join_policy.toUpperCase()}` : (n.tools && n.tools.length ? n.tools[0] : (n.subskills && n.subskills.length ? '@' + n.subskills[0] : '')));
 
         out += `<g class="${classes.join(' ')}" data-node-id="${esc(n.id)}" transform="translate(${p.x},${p.y})">`;
-        out += `<rect class="node-card" width="${p.w}" height="${p.h}" rx="11" fill="var(--bg-card)" stroke="var(--border-strong)" stroke-width="1.4"/>`;
-        out += `<rect x="0" y="0" width="5.5" height="${p.h}" rx="3" fill="${meta.accent}"/>`;
-        out += nodeIconMarkup(n.kind, 13, 10, meta.accent);
-        out += `<text x="35" y="22" font-size="10" font-weight="700" fill="${meta.accent}" letter-spacing="0.04em">${esc(meta.badge)}</text>`;
-        out += `<text x="${p.w - 10}" y="22" text-anchor="end" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="700" fill="var(--text-dim)">${esc(n.id)}</text>`;
+        out += `<rect class="node-card" width="${p.w}" height="${p.h}" rx="11" fill="var(--bg-card)" stroke="var(--border-strong)" stroke-width="1.35"/>`;
+        out += `<rect x="0" y="0" width="5" height="${p.h}" rx="2.5" fill="${meta.accent}"/>`;
+        out += nodeIconMarkup(n.kind, 12, 9, meta.accent);
+        out += `<text x="34" y="21" font-size="9.8" font-weight="700" fill="${meta.accent}" letter-spacing="0.04em">${esc(meta.badge)}</text>`;
+        out += `<text x="${p.w - 10}" y="21" text-anchor="end" font-size="9.8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="700" fill="var(--text-dim)">${esc(n.id)}</text>`;
         lines.forEach((ln, li) => {
-          out += `<text x="14" y="${43 + li * 15}" font-size="11.6" font-weight="600" fill="var(--text-main)"><tspan>${esc(ln)}</tspan></text>`;
+          out += `<text x="13" y="${41 + li * 15}" font-size="11.4" font-weight="600" fill="var(--text-main)"><tspan>${esc(ln)}</tspan></text>`;
         });
         if (outChip) {
           const shortChip = outChip.length > 29 ? outChip.slice(0, 28) + '…' : outChip;
-          out += `<text x="14" y="${p.h - 10}" font-size="9.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="var(--text-dim)">${esc(shortChip)}</text>`;
+          out += `<text x="13" y="${p.h - 9}" font-size="9.3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="var(--text-dim)">${esc(shortChip)}</text>`;
         }
         out += `</g>`;
       });
@@ -823,64 +1296,379 @@ PORTAL_JS = r"""
       return out;
     }
 
-    function renderDependencySVG() {
+    /* ========= Enterprise Layered & Clustered Dependency Graph ========= */
+    function computeComponentLayers(compIds, outMap, inMap) {
+      const compSet = new Set(compIds);
+      const inDeg = {};
+      compIds.forEach(id => { inDeg[id] = 0; });
+      compIds.forEach(u => {
+        (outMap[u] || []).forEach(v => {
+          if (compSet.has(v)) inDeg[v] = (inDeg[v] || 0) + 1;
+        });
+      });
+
+      const layerOf = {};
+      const remIn = Object.assign({}, inDeg);
+      const queue = compIds.filter(id => remIn[id] === 0);
+      compIds.forEach(id => { layerOf[id] = 0; });
+      const visited = new Set();
+      while (queue.length) {
+        const u = queue.shift();
+        visited.add(u);
+        (outMap[u] || []).forEach(v => {
+          if (!compSet.has(v)) return;
+          layerOf[v] = Math.max(layerOf[v] || 0, (layerOf[u] || 0) + 1);
+          remIn[v] -= 1;
+          if (remIn[v] === 0) queue.push(v);
+        });
+      }
+      compIds.forEach(id => { if (!visited.has(id)) layerOf[id] = 1; });
+
+      const layerMap = {};
+      compIds.forEach(id => {
+        const l = layerOf[id] || 0;
+        if (!layerMap[l]) layerMap[l] = [];
+        layerMap[l].push(id);
+      });
+      const layerKeys = Object.keys(layerMap).map(Number).sort((a, b) => a - b);
+      const layers = layerKeys.map(k => layerMap[k].sort());
+
+      for (let li = 1; li < layers.length; li++) {
+        const prevIdx = {};
+        layers[li - 1].forEach((id, idx) => { prevIdx[id] = idx; });
+        layers[li].sort((a, b) => {
+          const avg = (nid) => {
+            const parents = (inMap[nid] || []).filter(p => prevIdx[p] !== undefined);
+            if (!parents.length) return 999;
+            return parents.reduce((s, p) => s + prevIdx[p], 0) / parents.length;
+          };
+          return avg(a) - avg(b) || a.localeCompare(b);
+        });
+      }
+      return layers;
+    }
+
+    function buildFilteredDependencyModel() {
+      const q = (STATE.depSearch || '').trim().toLowerCase();
+      const filteredCatalog = CATALOG.filter(s => {
+        if (STATE.depSourceFilter !== 'all' && (s.source_type || 'local') !== STATE.depSourceFilter) return false;
+        if (STATE.depCategoryFilter !== 'all' && (s.category || 'general') !== STATE.depCategoryFilter) return false;
+        if (!q) return true;
+        return (s.id || '').toLowerCase().includes(q)
+          || (s.name || '').toLowerCase().includes(q)
+          || (s.description || '').toLowerCase().includes(q);
+      });
+
       const known = {};
       CATALOG.forEach(s => { known[s.id.toLowerCase()] = s.id; known[(s.name || '').toLowerCase()] = s.id; });
-      const edges = [];
+      const visibleSet = new Set(filteredCatalog.map(s => s.id));
+
+      const allEdges = [];
       const seen = new Set();
-      CATALOG.forEach(s => {
+      filteredCatalog.forEach(s => {
         (s.workflow.subskills || []).forEach(sub => {
           const target = known[sub.toLowerCase()] || sub;
           const k = `${s.id}->${target}`;
           if (s.id !== target && !seen.has(k)) {
             seen.add(k);
-            edges.push({ source: s.id, target, external: !CATALOG.some(c => c.id === target) });
+            const inCatalog = CATALOG.some(c => c.id === target);
+            allEdges.push({ source: s.id, target, external: !inCatalog });
           }
         });
       });
 
-      const allNodeIds = CATALOG.map(s => s.id);
-      edges.forEach(e => { if (!allNodeIds.includes(e.target)) allNodeIds.push(e.target); });
+      const externalEdgeCount = allEdges.filter(e => e.external).length;
+      const edges = STATE.depShowExternal ? allEdges : allEdges.filter(e => !e.external);
 
-      const cols = Math.min(3, Math.max(1, allNodeIds.length));
-      const w = 250, h = 76, gx = 48, gy = 46, px = 36, py = 36;
-      const pos = {};
-      allNodeIds.forEach((id, i) => {
-        const c = i % cols;
-        const r = Math.floor(i / cols);
-        pos[id] = { x: px + c * (w + gx), y: py + r * (h + gy) };
+      const connectedSet = new Set();
+      edges.forEach(e => { connectedSet.add(e.source); connectedSet.add(e.target); });
+
+      const connectedIds = Array.from(connectedSet);
+      const standaloneSkills = filteredCatalog.filter(s => !connectedSet.has(s.id));
+
+      const outMap = {};
+      const inMap = {};
+      const undirMap = {};
+      connectedIds.forEach(id => { outMap[id] = []; inMap[id] = []; undirMap[id] = []; });
+      edges.forEach(e => {
+        if (outMap[e.source] && !outMap[e.source].includes(e.target)) {
+          outMap[e.source].push(e.target);
+          inMap[e.target].push(e.source);
+          undirMap[e.source].push(e.target);
+          undirMap[e.target].push(e.source);
+        }
       });
-      const svgW = Math.max(680, px * 2 + cols * w + (cols - 1) * gx);
-      const rows = Math.ceil(allNodeIds.length / cols) || 1;
-      const svgH = Math.max(260, py * 2 + rows * h + (rows - 1) * gy);
 
-      let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
-        <defs><marker id="dep-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-          <path d="M 0 1 L 9 5 L 0 9 z" fill="#7C3AED"/>
-        </marker></defs>`;
+      // Partition connected skills into independent weakly connected chains
+      const seenComp = new Set();
+      const components = [];
+      connectedIds.forEach(startId => {
+        if (seenComp.has(startId)) return;
+        const compIds = [];
+        const qComp = [startId];
+        seenComp.add(startId);
+        while (qComp.length) {
+          const cur = qComp.shift();
+          compIds.push(cur);
+          (undirMap[cur] || []).forEach(nb => {
+            if (!seenComp.has(nb)) {
+              seenComp.add(nb);
+              qComp.push(nb);
+            }
+          });
+        }
+        const compSet = new Set(compIds);
+        const compEdgeCount = edges.filter(e => compSet.has(e.source) && compSet.has(e.target)).length;
+        const layers = computeComponentLayers(compIds, outMap, inMap);
+        components.push({ ids: compIds, layers, edgeCount: compEdgeCount });
+      });
 
+      components.sort((a, b) => b.ids.length - a.ids.length || b.edgeCount - a.edgeCount || a.ids[0].localeCompare(b.ids[0]));
+
+      return { filteredCatalog, visibleSet, edges, externalEdgeCount, connectedIds, standaloneSkills, components, outMap, inMap };
+    }
+
+    function renderDependencySVG(model) {
+      const { edges, connectedIds, standaloneSkills, components, outMap, inMap } = model;
+      const zoom = getZoom('deps');
+      const cardW = 244;
+      const cardH = 74;
+      const layerGapX = 88;
+      const rowGapY = 20;
+      const padX = 32;
+      const padY = 28;
+      const shelfGapX = 26;
+      const shelfGapY = 24;
+      const shelfMaxW = 1180;
+
+      const pos = {};
+      let curY = padY;
+      let maxRight = 820;
+      const sectionHeaders = [];
+      const clusterBoxes = [];
+
+      // Section 1: Connected Delegation Chains Packed in Multi-Column Horizontal Shelves
+      if (components.length) {
+        sectionHeaders.push({
+          x: padX,
+          y: curY + 12,
+          text: `CONNECTED DELEGATION ARCHITECTURE (${connectedIds.length} skills · ${edges.length} links · ${components.length} chain${components.length === 1 ? '' : 's'})`,
+        });
+        curY += 28;
+
+        let shelfX = padX;
+        let shelfY = curY;
+        let shelfRowH = 0;
+
+        components.forEach((comp, ci) => {
+          const maxRows = Math.max(1, ...comp.layers.map(l => l.length));
+          const innerW = comp.layers.length * cardW + Math.max(0, comp.layers.length - 1) * layerGapX;
+          const innerH = maxRows * cardH + Math.max(0, maxRows - 1) * rowGapY;
+          const boxW = Math.max(320, innerW + 32);
+          const boxH = innerH + 46;
+
+          if (shelfX > padX && shelfX + boxW > shelfMaxW) {
+            shelfX = padX;
+            shelfY += shelfRowH + shelfGapY;
+            shelfRowH = 0;
+          }
+
+          const innerStartX = shelfX + 16;
+          const innerStartY = shelfY + 32;
+
+          comp.layers.forEach((layerIds, li) => {
+            const x = innerStartX + li * (cardW + layerGapX);
+            const colH = layerIds.length * cardH + Math.max(0, layerIds.length - 1) * rowGapY;
+            const startY = innerStartY + (innerH - colH) / 2;
+            layerIds.forEach((id, ri) => {
+              pos[id] = { x, y: startY + ri * (cardH + rowGapY), w: cardW, h: cardH };
+            });
+          });
+
+          const chainTitle = components.length > 1
+            ? `Delegation Chain ${ci + 1} (${comp.ids.length} skills · ${comp.edgeCount} link${comp.edgeCount === 1 ? '' : 's'})`
+            : `Primary Delegation Chain (${comp.ids.length} skills · ${comp.edgeCount} link${comp.edgeCount === 1 ? '' : 's'})`;
+          clusterBoxes.push({ x: shelfX, y: shelfY, w: boxW, h: boxH, title: chainTitle });
+
+          maxRight = Math.max(maxRight, shelfX + boxW + padX);
+          shelfX += boxW + shelfGapX;
+          shelfRowH = Math.max(shelfRowH, boxH);
+        });
+
+        curY = shelfY + shelfRowH + 34;
+      }
+
+      // Section 2: Standalone / Independent Skills Grouped by Domain Category
+      if (STATE.depViewMode === 'clustered' && standaloneSkills.length) {
+        sectionHeaders.push({ x: padX, y: curY + 12, text: `INDEPENDENT SKILLS GROUPED BY DOMAIN (${standaloneSkills.length})` });
+        curY += 28;
+
+        const byCat = {};
+        standaloneSkills.forEach(s => {
+          const lbl = s.category_label || 'General & Ops';
+          if (!byCat[lbl]) byCat[lbl] = [];
+          byCat[lbl].push(s);
+        });
+        const catNames = Object.keys(byCat).sort((a, b) => byCat[b].length - byCat[a].length || a.localeCompare(b));
+        const cols = Math.min(4, Math.max(2, Math.floor((Math.max(maxRight, 1080) - padX * 2) / (cardW + 18))));
+
+        catNames.forEach(cname => {
+          const list = byCat[cname];
+          const boxTop = curY;
+          const innerTop = boxTop + 32;
+          const gapX = 18;
+          const gapY = 16;
+          list.forEach((s, i) => {
+            const c = i % cols;
+            const r = Math.floor(i / cols);
+            pos[s.id] = { x: padX + c * (cardW + gapX), y: innerTop + r * (cardH + gapY), w: cardW, h: cardH };
+            maxRight = Math.max(maxRight, pos[s.id].x + cardW + padX + 12);
+          });
+          const rows = Math.ceil(list.length / cols);
+          const boxH = 32 + rows * cardH + (rows - 1) * gapY + 16;
+          const boxW = Math.min(cols, list.length) * cardW + Math.max(0, Math.min(cols, list.length) - 1) * gapX + 28;
+          clusterBoxes.push({ x: padX - 14, y: boxTop, w: Math.max(320, boxW), h: boxH, title: `${cname} (${list.length})` });
+          curY += boxH + 22;
+        });
+      }
+
+      const renderedIds = Object.keys(pos);
+      if (!renderedIds.length) {
+        return `<svg viewBox="0 0 600 180" data-vb-w="600" data-vb-h="180" style="width:600px;height:180px;">
+          <text x="300" y="92" text-anchor="middle" fill="var(--text-dim)" font-size="13">
+            No inter-skill delegations match the current filter. Switch to "All Skills (Clustered)" to view standalone skills.
+          </text>
+        </svg>`;
+      }
+
+      const svgW = Math.round(Math.max(760, maxRight + 16));
+      const svgH = Math.round(Math.max(260, curY + 20));
+      const renderW = Math.max(80, Math.round(svgW * zoom));
+      const renderH = Math.max(50, Math.round(svgH * zoom));
+
+      // Focus neighborhood calculation
+      const focusId = STATE.depFocusId && pos[STATE.depFocusId] ? STATE.depFocusId : null;
+      const focusHits = new Set();
+      if (focusId) {
+        focusHits.add(focusId);
+        (inMap[focusId] || []).forEach(id => focusHits.add(id));
+        (outMap[focusId] || []).forEach(id => focusHits.add(id));
+      }
+
+      let svg = `<svg class="dep-svg ${focusId ? 'has-focus' : ''}" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${svgW} ${svgH}" data-vb-w="${svgW}" data-vb-h="${svgH}" style="width:${renderW}px;height:${renderH}px;max-width:none;">
+        <defs>
+          <marker id="dep-arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#7C3AED"/>
+          </marker>
+          <marker id="dep-arr-in" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#1A73E8"/>
+          </marker>
+        </defs>`;
+
+      sectionHeaders.forEach(sh => {
+        svg += `<text x="${sh.x}" y="${sh.y}" font-size="10.5" font-weight="700" letter-spacing="0.06em" fill="var(--text-dim)">${esc(sh.text)}</text>`;
+      });
+
+      clusterBoxes.forEach(cb => {
+        svg += `<rect class="dep-cluster-box" x="${cb.x}" y="${cb.y}" width="${cb.w}" height="${cb.h}" rx="14"/>`;
+        if (cb.title) {
+          svg += `<text x="${cb.x + 14}" y="${cb.y + 21}" font-size="11.5" font-weight="700" fill="var(--text-main)">${esc(cb.title)}</text>`;
+        }
+      });
+
+      // Smooth Horizontal Port-to-Port Cubic Bézier Edges (zero crisscrossing over card text!)
       edges.forEach(e => {
         const a = pos[e.source], b = pos[e.target];
         if (!a || !b) return;
-        const x1 = a.x + w / 2, y1 = a.y + h / 2;
-        const x2 = b.x + w / 2, y2 = b.y + h / 2;
-        svg += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#7C3AED" stroke-width="2" ${e.external ? 'stroke-dasharray="5 4"' : ''} marker-end="url(#dep-arr)"/>`;
+        const x1 = a.x + a.w;
+        const y1 = a.y + a.h / 2;
+        const x2 = b.x;
+        const y2 = b.y + b.h / 2;
+        const dx = Math.max(36, Math.abs(x2 - x1) * 0.48);
+        const d = x2 >= x1
+          ? `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+          : `M ${x1} ${y1} C ${x1 + 52} ${y1 - 56}, ${x2 - 52} ${y2 - 56}, ${x2} ${y2}`;
+
+        const isFocusHit = focusId && (e.source === focusId || e.target === focusId);
+        const isIncoming = focusId && e.target === focusId;
+        const stroke = isIncoming ? '#1A73E8' : '#7C3AED';
+        const marker = isIncoming ? 'url(#dep-arr-in)' : 'url(#dep-arr)';
+        const cls = `dep-edge${isFocusHit ? ' focus-hit' : ''}`;
+        svg += `<path class="${cls}" d="${d}" fill="none" stroke="${stroke}" stroke-width="2" ${e.external ? 'stroke-dasharray="5 4"' : ''} marker-end="${marker}"/>`;
       });
 
-      allNodeIds.forEach(id => {
+      // Clean Source-Color-Coded Cards with Connection Port Dots
+      renderedIds.forEach(id => {
         const p = pos[id];
         const sk = CATALOG.find(c => c.id === id);
         const isExt = !sk;
-        const active = id === STATE.activeId;
-        svg += `<g class="dep-node" data-dep-id="${esc(id)}" transform="translate(${p.x},${p.y})">
-          <rect width="${w}" height="${h}" rx="12" fill="var(--bg-card)" stroke="${active ? '#1A73E8' : (isExt ? '#7C3AED' : 'var(--border-strong)')}" stroke-width="${active ? 2.4 : 1.5}" ${isExt ? 'stroke-dasharray="4 3"' : ''}/>
-          <text x="14" y="28" font-size="12.5" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="var(--text-main)">${esc(id.slice(0, 28))}</text>
-          <text x="14" y="48" font-size="11" fill="var(--text-dim)">${isExt ? 'External Sub-Skill Reference' : `${sk.workflow.stats.steps} steps · ${sk.workflow.tools.length} tools · ${sk.source_label || 'Local'}`}</text>
-        </g>`;
+        const srcType = isExt ? 'external' : (sk.source_type || 'local');
+        const accent = SOURCE_ACCENTS[srcType] || '#64748B';
+        const inCnt = (inMap[id] || []).length;
+        const outCnt = (outMap[id] || []).length;
+        const isCenter = focusId === id;
+        const isHit = !focusId || focusHits.has(id);
+        const isActive = id === STATE.activeId;
+        const classes = ['dep-node'];
+        if (isHit) classes.push('focus-hit');
+        if (isCenter) classes.push('focus-center');
+
+        const titleTxt = id.length > 26 ? id.slice(0, 25) + '…' : id;
+        const subTxt = isExt
+          ? 'External Sub-Skill Reference'
+          : `${sk.workflow.stats.steps} steps · ${sk.workflow.tools.length} tools · ${(sk.category_label || 'General')}`;
+
+        svg += `<g class="${classes.join(' ')}" data-dep-id="${esc(id)}" transform="translate(${p.x},${p.y})">`;
+        svg += `<rect class="dep-card" width="${p.w}" height="${p.h}" rx="11" fill="var(--bg-card)" stroke="${isActive ? '#1A73E8' : (isExt ? '#7C3AED' : 'var(--border-strong)')}" stroke-width="${isActive ? 2.2 : 1.35}" ${isExt ? 'stroke-dasharray="4 3"' : ''}/>`;
+        svg += `<rect x="0" y="0" width="5" height="${p.h}" rx="2.5" fill="${accent}"/>`;
+        if (inCnt > 0) svg += `<circle cx="0" cy="${p.h / 2}" r="4" fill="#1A73E8" stroke="var(--bg-card)" stroke-width="1.5"/>`;
+        if (outCnt > 0) svg += `<circle cx="${p.w}" cy="${p.h / 2}" r="4" fill="#7C3AED" stroke="var(--bg-card)" stroke-width="1.5"/>`;
+        svg += `<text x="14" y="25" font-size="11.8" font-weight="700" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" fill="var(--text-main)">${esc(titleTxt)}</text>`;
+        svg += `<text x="14" y="43" font-size="10.2" fill="var(--text-dim)">${esc(subTxt.slice(0, 38))}</text>`;
+        const pillText = isExt ? 'EXTERNAL' : `${(sk.sub_source || sk.source_label || 'Local').slice(0, 22)}${(inCnt || outCnt) ? ` · ${inCnt}↓ ${outCnt}→` : ''}`;
+        svg += `<text x="14" y="61" font-size="9.5" font-weight="600" fill="${accent}">${esc(pillText)}</text>`;
+        svg += `</g>`;
       });
 
       svg += '</svg>';
       return svg;
+    }
+
+    function renderDependencyInspector(model) {
+      const targetId = STATE.depFocusId || STATE.activeId;
+      const sk = CATALOG.find(c => c.id === targetId);
+      const callers = model.inMap[targetId] || [];
+      const callees = model.outMap[targetId] || [];
+
+      if (!targetId) {
+        return `<div class="inspector-card">
+          <h3>Dependency Inspector</h3>
+          <p style="font-size:12px;color:var(--text-dim);margin:0;line-height:1.5;">
+            Click any skill card to spotlight its exact upstream callers and downstream sub-skill delegations while dimming unrelated nodes.
+          </p>
+        </div>`;
+      }
+      return `<div class="inspector-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;">
+          <span class="badge ${sk ? 'info' : 'purple'}">${sk ? 'WORKSPACE SKILL' : 'EXTERNAL REF'}</span>
+          ${STATE.depFocusId ? `<button type="button" class="btn-ghost btn-xs" id="btn-dep-clear-focus">Clear Focus</button>` : ''}
+        </div>
+        <h3 style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;word-break:break-word;">/${esc(targetId)}</h3>
+        ${sk ? `<p style="font-size:11.5px;color:var(--text-muted);margin:0 0 10px;line-height:1.45;">${esc((sk.description || '').slice(0, 180))}</p>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:11px;">
+          ${sourceMetaBadge(sk)}
+          <span class="cat-pill">${esc(sk.category_label || 'General')}</span>
+        </div>` : `<p style="font-size:11.5px;color:var(--text-dim);margin:0 0 10px;">Referenced by another skill but not yet loaded into this workspace.</p>`}
+        <div style="margin-bottom:9px;">
+          <div style="font-size:10.5px;font-weight:700;color:var(--text-dim);margin-bottom:4px;">UPSTREAM CALLERS (${callers.length})</div>
+          ${callers.length ? callers.map(c => `<button type="button" class="preset-btn" data-dep-jump="${esc(c)}" style="margin:0 4px 4px 0;">← ${esc(c)}</button>`).join('') : '<span style="font-size:11.5px;color:var(--text-dim);">None (Top-level entry skill)</span>'}
+        </div>
+        <div style="margin-bottom:12px;">
+          <div style="font-size:10.5px;font-weight:700;color:var(--text-dim);margin-bottom:4px;">DOWNSTREAM DELEGATIONS (${callees.length})</div>
+          ${callees.length ? callees.map(c => `<button type="button" class="preset-btn" data-dep-jump="${esc(c)}" style="margin:0 4px 4px 0;">→ ${esc(c)}</button>`).join('') : '<span style="font-size:11.5px;color:var(--text-dim);">None (Leaf skill)</span>'}
+        </div>
+        ${sk ? `<button type="button" class="btn-action btn-sm" id="btn-dep-open-skill" data-open-id="${esc(sk.id)}" style="width:100%;">Open Skill Acyclic DAG →</button>` : ''}
+      </div>`;
     }
 
     /* ========= Wave-by-Wave Dry-Run Simulator ========= */
@@ -917,7 +1705,6 @@ PORTAL_JS = r"""
       const byId = {};
       s.workflow.nodes.forEach(n => { byId[n.id] = n; });
 
-      // Handle explicit decision response if paused
       if (sim.pausedKind === 'hitl') {
         if (decisionChoice === 'reject') {
           sim.blocked = true;
@@ -935,9 +1722,7 @@ PORTAL_JS = r"""
         const outgoing = s.workflow.edges.filter(e => e.from === condId);
         outgoing.forEach(e => {
           const lbl = (e.label || '').toUpperCase();
-          if (decisionChoice && lbl && lbl !== decisionChoice.toUpperCase()) {
-            sim.skippedIds.add(e.to);
-          }
+          if (decisionChoice && lbl && lbl !== decisionChoice.toUpperCase()) sim.skippedIds.add(e.to);
         });
         sim.doneIds.add(condId);
         sim.activeIds.delete(condId);
@@ -945,7 +1730,6 @@ PORTAL_JS = r"""
         sim.pausedKind = null;
         sim.pausedNodeId = null;
       } else {
-        // Complete current active nodes unless one needs interactive pause
         const activeArr = Array.from(sim.activeIds);
         const hitlNode = activeArr.map(id => byId[id]).find(n => n && n.kind === 'hitl');
         if (hitlNode) {
@@ -1042,9 +1826,7 @@ PORTAL_JS = r"""
       const anchor = STATE.selectedNodeId && s.workflow.nodes.some(n => n.id === STATE.selectedNodeId)
         ? STATE.selectedNodeId
         : (s.workflow.nodes.length >= 2 ? s.workflow.nodes[s.workflow.nodes.length - 2].id : 'TRIG');
-      if (anchor && anchor !== id) {
-        s.workflow.edges.push({ from: anchor, to: id, label: '' });
-      }
+      if (anchor && anchor !== id) s.workflow.edges.push({ from: anchor, to: id, label: '' });
       STATE.selectedNodeId = id;
       recomputeSkillDerived(s);
       showToast('ok', `Added ${NODE_TYPES[kind].label} [${id}]`);
@@ -1107,6 +1889,8 @@ PORTAL_JS = r"""
       clone.urn = `urn:skill:studio:draft:${baseSlug}`;
       clone.source_type = 'local';
       clone.source_label = 'Studio Draft';
+      clone.sub_source = 'Studio Draft';
+      delete clone.registry_resource;
       const trig = clone.workflow.nodes.find(n => n.kind === 'trigger');
       if (trig) trig.label = '/' + baseSlug;
       recomputeSkillDerived(clone);
@@ -1182,6 +1966,84 @@ PORTAL_JS = r"""
       }
     }
 
+    /* ========= Live GCP Locations & Engines Discovery ========= */
+    function populateDiscoverySelects(info) {
+      if (!info) return;
+      const arLocSel = document.getElementById('conn-ar-location');
+      const stLocSel = document.getElementById('conn-store-location');
+      const stEngSel = document.getElementById('conn-store-engine');
+      const pubLocSel = document.getElementById('pub-location');
+      const pubEngSel = document.getElementById('pub-engine');
+
+      const arLocs = (info.agent_registry_locations || []).length
+        ? info.agent_registry_locations
+        : [{ id: 'global', display_name: 'global' }, { id: 'eu', display_name: 'eu' }, { id: 'us', display_name: 'us' }];
+      const locHtml = arLocs.map(l => `<option value="${esc(l.id)}">${esc(l.id)}${l.display_name && l.display_name !== l.id ? ` (${esc(l.display_name)})` : ''}</option>`).join('');
+
+      [arLocSel, pubLocSel].forEach(sel => {
+        if (!sel) return;
+        const prev = sel.value || 'global';
+        safeSetHTML(sel, locHtml);
+        if (arLocs.some(l => l.id === prev)) sel.value = prev;
+      });
+
+      if (stLocSel) {
+        const deLocs = (info.discovery_engine_locations || ['global', 'eu', 'us']);
+        const merged = Array.from(new Set([...deLocs, ...arLocs.slice(0, 10).map(l => l.id)]));
+        const prev = stLocSel.value || 'global';
+        safeSetHTML(stLocSel, merged.map(l => `<option value="${esc(l)}">${esc(l)}</option>`).join(''));
+        if (merged.includes(prev)) stLocSel.value = prev;
+      }
+
+      const engines = info.engines || [];
+      const engOpts = engines.length
+        ? engines.map(e => `<option value="${esc(e.engine_id)}" data-loc="${esc(e.location)}">${esc(e.display_name || e.engine_id)} (${esc(e.engine_id)} · ${esc(e.location)})</option>`).join('')
+        : `<option value="${esc(CAPS.defaults.engine_id || 'global-gemini-enterprise')}" data-loc="global">${esc(CAPS.defaults.engine_id || 'global-gemini-enterprise')} (default)</option>`;
+
+      [stEngSel, pubEngSel].forEach(sel => {
+        if (!sel) return;
+        const prev = sel.value;
+        safeSetHTML(sel, engOpts);
+        if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+      });
+
+      const cc = info.catalog_counts || {};
+      const summaryHtml = `
+        <span class="badge info">${arLocs.length} AR locations</span>
+        <span class="badge purple">${engines.length} GE engine(s)</span>
+        <span class="badge neutral">Private: ${cc.private || 0}</span>
+        <span class="badge neutral">GE Store: ${cc.gemini_enterprise || 0}</span>
+        <span class="badge neutral">GCP Official: ${cc.google_cloud || 0}</span>
+      `;
+      safeSetHTML(document.getElementById('discover-summary-ar'), summaryHtml);
+      safeSetHTML(document.getElementById('discover-summary-store'), summaryHtml);
+    }
+
+    async function discoverGcpSources(project, force = false) {
+      const proj = (project || CAPS.defaults.project || 'sobi-1').trim();
+      if (!proj) return null;
+      if (!force && STATE.discoveredByProject[proj]) {
+        populateDiscoverySelects(STATE.discoveredByProject[proj]);
+        return STATE.discoveredByProject[proj];
+      }
+      const statusEl = document.getElementById('conn-status-msg');
+      if (statusEl) statusEl.textContent = `Discovering available locations & Gemini Enterprise engines in ${proj}…`;
+      try {
+        const res = await fetch(`/api/sources/discover?project=${encodeURIComponent(proj)}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        STATE.discoveredByProject[proj] = data;
+        populateDiscoverySelects(data);
+        if (statusEl) {
+          statusEl.textContent = `Discovered ${(data.agent_registry_locations || []).length} locations and ${(data.engines || []).length} Gemini Enterprise engine(s) in ${proj}.`;
+        }
+        return data;
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Discovery note: ${err.message}`;
+        return null;
+      }
+    }
+
     /* ========= Multi-Source Workspace Merging ========= */
     function mergeSkillsIntoWorkspace(newSkills, mode = 'merge') {
       if (!Array.isArray(newSkills) || !newSkills.length) return;
@@ -1203,8 +2065,6 @@ PORTAL_JS = r"""
     async function handleDroppedOrSelectedFiles(fileList) {
       const files = Array.from(fileList || []);
       if (!files.length) return;
-
-      // Check if folder upload (multiple files with webkitRelativePath)
       const hasRelPaths = files.some(f => f.webkitRelativePath && f.webkitRelativePath.includes('/'));
       if (hasRelPaths && !files.every(f => f.name.toLowerCase().endsWith('.zip'))) {
         const textFiles = [];
@@ -1232,7 +2092,6 @@ PORTAL_JS = r"""
         return;
       }
 
-      // Single or multiple .zip / .md files
       let importedTotal = 0;
       for (const f of files) {
         const lower = f.name.toLowerCase();
@@ -1241,14 +2100,11 @@ PORTAL_JS = r"""
             const buf = await f.arrayBuffer();
             const u8 = new Uint8Array(buf);
             let bin = '';
-            for (let i = 0; i < u8.length; i += 0x8000) {
-              bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
-            }
-            const b64 = btoa(bin);
+            for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
             const res = await fetch('/api/import/upload', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ filename: f.name, zip_base64: b64 }),
+              body: JSON.stringify({ filename: f.name, zip_base64: btoa(bin) }),
             });
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -1291,7 +2147,10 @@ PORTAL_JS = r"""
         const compiled = data.skill;
         if (targetSkill) {
           pushUndoSnapshot(targetSkill);
+          const preserveReg = targetSkill.registry_resource;
           Object.assign(targetSkill, compiled);
+          if (preserveReg) targetSkill.registry_resource = preserveReg;
+          delete STATE.mermaidDraftBySkill[targetSkill.id];
           showToast('ok', `Recompiled /${compiled.name} into Acyclic DAG`);
           renderAll();
         } else {
@@ -1303,7 +2162,7 @@ PORTAL_JS = r"""
       }
     }
 
-    /* ========= Topbar, Sidebar & Main Renderers ========= */
+    /* ========= Topbar, Sidebar & Sub-Filters ========= */
     function updateTopbarSummary() {
       const badgeEl = document.getElementById('connected-summary-text');
       if (badgeEl) {
@@ -1323,7 +2182,7 @@ PORTAL_JS = r"""
           iapEl.title = `Authenticated via Google Cloud IAP as ${CAPS.iap_user}`;
         } else {
           iapEl.className = 'iap-pill local';
-          iapEl.textContent = CAPS.writable ? 'Local Writable' : 'Cloud Read-Only';
+          iapEl.textContent = CAPS.writable ? 'Local Writable' : 'Cloud Studio';
         }
       }
     }
@@ -1335,9 +2194,9 @@ PORTAL_JS = r"""
         { key: 'all', label: 'All' },
         { key: 'agent_registry', label: 'Agent Registry' },
         { key: 'skills_store', label: 'Skills Store' },
+        { key: 'github', label: 'GitHub' },
         { key: 'local', label: 'Local' },
         { key: 'upload', label: 'Uploaded' },
-        { key: 'github', label: 'GitHub' },
       ];
       const markup = types.map(t => {
         const cnt = t.key === 'all' ? CATALOG.length : CATALOG.filter(s => (s.source_type || 'local') === t.key).length;
@@ -1348,29 +2207,118 @@ PORTAL_JS = r"""
       box.querySelectorAll('[data-src-filter]').forEach(btn => {
         btn.addEventListener('click', () => {
           STATE.sourceFilter = btn.dataset.srcFilter;
+          STATE.subSourceFilter = 'all';
           renderSidebar();
         });
       });
     }
 
+    function renderSidebarSubFilters() {
+      const box = document.getElementById('sidebar-subfilters');
+      if (!box) return;
+      const basePool = STATE.sourceFilter === 'all'
+        ? CATALOG
+        : CATALOG.filter(s => (s.source_type || 'local') === STATE.sourceFilter);
+
+      const subMap = {};
+      const catMap = {};
+      basePool.forEach(s => {
+        const ss = s.sub_source || s.source_label || 'Local Workspace';
+        subMap[ss] = (subMap[ss] || 0) + 1;
+        const ck = s.category || 'general';
+        const cl = s.category_label || 'General & Ops';
+        if (!catMap[ck]) catMap[ck] = { label: cl, count: 0 };
+        catMap[ck].count += 1;
+      });
+
+      const subOpts = `<option value="all">All Sub-Sources (${basePool.length})</option>` +
+        Object.entries(subMap).sort((a, b) => b[1] - a[1]).map(([k, v]) =>
+          `<option value="${esc(k)}" ${STATE.subSourceFilter === k ? 'selected' : ''}>${esc(k)} (${v})</option>`
+        ).join('');
+
+      const catOpts = `<option value="all">All Domains</option>` +
+        Object.entries(catMap).sort((a, b) => b[1].count - a[1].count).map(([k, obj]) =>
+          `<option value="${esc(k)}" ${STATE.categoryFilter === k ? 'selected' : ''}>${esc(obj.label)} (${obj.count})</option>`
+        ).join('');
+
+      const traits = [
+        { k: 'all', lbl: 'Any' },
+        { k: 'pass', lbl: 'PASS' },
+        { k: 'parallel', lbl: 'Parallel ×2+' },
+        { k: 'hitl', lbl: 'Human Gate' },
+        { k: 'subskills', lbl: 'Sub-Skills' },
+      ];
+      const hasSubActive = STATE.subSourceFilter !== 'all' || STATE.categoryFilter !== 'all' || STATE.traitFilter !== 'all' || STATE.searchQuery.trim() !== '';
+
+      safeSetHTML(box, `
+        <div class="subfilter-row">
+          <select class="subfilter-select" id="sel-subsource" aria-label="Filter by catalog or sub-source">${subOpts}</select>
+          <select class="subfilter-select" id="sel-category" aria-label="Filter by domain category">${catOpts}</select>
+        </div>
+        <div class="trait-pills">
+          ${traits.map(t => `<button type="button" class="trait-pill ${STATE.traitFilter === t.k ? 'active' : ''}" data-trait="${t.k}">${t.lbl}</button>`).join('')}
+          ${hasSubActive ? `<button type="button" class="trait-pill" id="btn-clear-subfilters" style="color:var(--gcp-red);border-color:var(--tint-red-bd);">✕ Reset</button>` : ''}
+        </div>
+      `);
+
+      document.getElementById('sel-subsource')?.addEventListener('change', (ev) => {
+        STATE.subSourceFilter = ev.target.value;
+        renderSidebar();
+      });
+      document.getElementById('sel-category')?.addEventListener('change', (ev) => {
+        STATE.categoryFilter = ev.target.value;
+        renderSidebar();
+      });
+      box.querySelectorAll('[data-trait]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          STATE.traitFilter = btn.dataset.trait;
+          renderSidebar();
+        });
+      });
+      document.getElementById('btn-clear-subfilters')?.addEventListener('click', () => {
+        STATE.sourceFilter = 'all';
+        STATE.subSourceFilter = 'all';
+        STATE.categoryFilter = 'all';
+        STATE.traitFilter = 'all';
+        STATE.searchQuery = '';
+        const inp = document.getElementById('search-input');
+        if (inp) inp.value = '';
+        renderSidebar();
+      });
+    }
+
     function renderSidebar() {
       renderSourceFilterChips();
+      renderSidebarSubFilters();
       const list = document.getElementById('skill-list');
+      const countEl = document.getElementById('sidebar-count');
       if (!list) return;
       const q = (STATE.searchQuery || '').trim().toLowerCase();
       const filtered = CATALOG.filter(s => {
         if (STATE.sourceFilter !== 'all' && (s.source_type || 'local') !== STATE.sourceFilter) return false;
+        const ss = s.sub_source || s.source_label || 'Local Workspace';
+        if (STATE.subSourceFilter !== 'all' && ss !== STATE.subSourceFilter) return false;
+        if (STATE.categoryFilter !== 'all' && (s.category || 'general') !== STATE.categoryFilter) return false;
+        if (STATE.traitFilter === 'pass' && overallStatus(s.compliance) !== 'PASS') return false;
+        if (STATE.traitFilter === 'parallel' && ((s.workflow.dag || {}).max_parallelism || 1) < 2) return false;
+        if (STATE.traitFilter === 'hitl' && ((s.workflow.stats || {}).hitl_gates || 0) < 1) return false;
+        if (STATE.traitFilter === 'subskills' && !(s.workflow.subskills || []).length) return false;
         if (!q) return true;
         return (s.id || '').toLowerCase().includes(q)
           || (s.name || '').toLowerCase().includes(q)
           || (s.description || '').toLowerCase().includes(q)
-          || (s.source_label || '').toLowerCase().includes(q)
+          || (s.sub_source || s.source_label || '').toLowerCase().includes(q)
+          || (s.category_label || '').toLowerCase().includes(q)
           || (s.workflow.tools || []).some(t => t.toLowerCase().includes(q));
       });
 
+      if (countEl) {
+        safeSetHTML(countEl, `<span>Showing <strong>${filtered.length}</strong> of ${CATALOG.length} skills</span>`);
+      }
+
       if (!filtered.length) {
-        safeSetHTML(list, `<div class="empty-state" style="padding:28px 12px;">
-          <p style="font-size:13px;margin:0 0 10px;">No skills match this filter.</p>
+        safeSetHTML(list, `<div class="empty-state" style="padding:26px 12px;">
+          <p style="font-size:12.5px;margin:0 0 10px;">No skills match these filters.</p>
           <button type="button" class="btn-secondary btn-sm" id="btn-sidebar-connect">Connect Source</button>
         </div>`);
         document.getElementById('btn-sidebar-connect')?.addEventListener('click', () => openSourcesDialog('agent_registry'));
@@ -1390,8 +2338,9 @@ PORTAL_JS = r"""
           <div class="skill-card-desc">${esc(s.description || 'No description provided.')}</div>
           <div class="skill-card-meta">
             ${sourceMetaBadge(s)}
+            <span class="cat-pill">${esc(s.category_label || 'General')}</span>
             <span class="badge ${st.toLowerCase()}" style="font-size:9.5px;padding:1px 6px;">${st}</span>
-            <span class="badge ${isAcyclic ? 'info' : 'fail'}" style="font-size:9.5px;padding:1px 6px;">${isAcyclic ? `DAG · ${dag.max_depth || 1}W · ×${dag.max_parallelism || 1}` : 'CYCLE!'}</span>
+            <span class="badge ${isAcyclic ? 'info' : 'fail'}" style="font-size:9.5px;padding:1px 6px;">${isAcyclic ? `${dag.max_depth || 1}W · ×${dag.max_parallelism || 1}` : 'CYCLE!'}</span>
           </div>
         </div>`;
       }).join('');
@@ -1410,31 +2359,31 @@ PORTAL_JS = r"""
       if (!node) {
         return `<div class="inspector-card">
           <h3>Node Inspector</h3>
-          <p style="font-size:12.5px;color:var(--text-dim);margin:0;line-height:1.5;">
-            Click any node in the Acyclic DAG canvas to inspect its phase, instructions, bound tools, sub-skill delegations, and output variables.
+          <p style="font-size:12px;color:var(--text-dim);margin:0;line-height:1.5;">
+            Click any node in the Acyclic DAG canvas to inspect its phase, execution instructions, bound tools, sub-skill delegations, and output variables.
           </p>
         </div>`;
       }
       const meta = NODE_TYPES[node.kind] || NODE_TYPES.step;
       const toolsHtml = (node.tools || []).length
         ? node.tools.map(t => `<span class="badge pass" style="font-family:monospace;">${esc(t)}</span>`).join(' ')
-        : '<span style="color:var(--text-dim);font-size:12px;">None</span>';
+        : '<span style="color:var(--text-dim);font-size:11.5px;">None</span>';
       const subsHtml = (node.subskills || []).length
         ? node.subskills.map(sb => `<span class="badge purple">@${esc(sb)}</span>`).join(' ')
-        : '<span style="color:var(--text-dim);font-size:12px;">None</span>';
+        : '<span style="color:var(--text-dim);font-size:11.5px;">None</span>';
 
       return `<div class="inspector-card">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;">
           <span class="badge info" style="border-color:${meta.accent};color:${meta.accent};background:${meta.tint};">${esc(meta.badge)}</span>
-          <code style="font-size:12px;color:var(--text-dim);">${esc(node.id)}</code>
+          <code style="font-size:11.5px;color:var(--text-dim);">${esc(node.id)}</code>
         </div>
-        <h3 style="margin-bottom:6px;">${esc(node.label)}</h3>
-        <div style="font-size:11.5px;color:var(--text-dim);margin-bottom:10px;">Phase: <strong>${esc(node.phase || 'Workflow')}</strong></div>
-        <div style="font-size:12.5px;line-height:1.5;color:var(--text-muted);background:var(--bg-app);padding:10px;border-radius:8px;border:1px solid var(--border);margin-bottom:12px;white-space:pre-wrap;">${esc(node.detail || node.label)}</div>
-        ${node.output_var ? `<div style="margin-bottom:8px;font-size:12px;">Output Variable: <code>${esc(node.output_var)}</code></div>` : ''}
-        ${node.join_policy ? `<div style="margin-bottom:8px;font-size:12px;">Fan-In Join Policy: <span class="badge indigo">${esc(node.join_policy.toUpperCase())}</span></div>` : ''}
-        <div style="margin-bottom:8px;"><div style="font-size:11px;font-weight:700;color:var(--text-dim);margin-bottom:4px;">BOUND TOOLS / SCRIPTS</div>${toolsHtml}</div>
-        <div><div style="font-size:11px;font-weight:700;color:var(--text-dim);margin-bottom:4px;">DELEGATED SUB-SKILLS</div>${subsHtml}</div>
+        <h3 style="margin-bottom:5px;">${esc(node.label)}</h3>
+        <div style="font-size:11px;color:var(--text-dim);margin-bottom:9px;">Phase: <strong>${esc(node.phase || 'Workflow')}</strong></div>
+        <div style="font-size:12px;line-height:1.48;color:var(--text-muted);background:var(--bg-app);padding:9px;border-radius:8px;border:1px solid var(--border);margin-bottom:10px;white-space:pre-wrap;">${esc(node.detail || node.label)}</div>
+        ${node.output_var ? `<div style="margin-bottom:7px;font-size:11.5px;">Output Variable: <code>${esc(node.output_var)}</code></div>` : ''}
+        ${node.join_policy ? `<div style="margin-bottom:7px;font-size:11.5px;">Fan-In Join Policy: <span class="badge indigo">${esc(node.join_policy.toUpperCase())}</span></div>` : ''}
+        <div style="margin-bottom:8px;"><div style="font-size:10.5px;font-weight:700;color:var(--text-dim);margin-bottom:4px;">BOUND TOOLS / SCRIPTS</div>${toolsHtml}</div>
+        <div><div style="font-size:10.5px;font-weight:700;color:var(--text-dim);margin-bottom:4px;">DELEGATED SUB-SKILLS</div>${subsHtml}</div>
       </div>`;
     }
 
@@ -1454,9 +2403,9 @@ PORTAL_JS = r"""
           <button type="button" class="palette-btn" data-add-kind="stop">🛑 Stop / Deliverable</button>
         </div>
 
-        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
+        <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;">
         <h3>Wire Edge (Cycle-Guarded)</h3>
-        <div id="cycle-guard-alert" style="display:none;background:var(--tint-red-bg);border:1px solid var(--tint-red-bd);color:var(--gcp-red);border-radius:8px;padding:8px 10px;font-size:11.5px;font-weight:600;margin-bottom:9px;line-height:1.4;"></div>
+        <div id="cycle-guard-alert" style="display:none;background:var(--tint-red-bg);border:1px solid var(--tint-red-bd);color:var(--gcp-red);border-radius:8px;padding:7px 9px;font-size:11px;font-weight:600;margin-bottom:8px;line-height:1.4;"></div>
         <div class="field">
           <label for="edge-from">From Node</label>
           <select id="edge-from">${nodeOpts}</select>
@@ -1470,8 +2419,8 @@ PORTAL_JS = r"""
           <input type="text" id="edge-label" placeholder="YES, ELSE, or blank">
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button type="button" class="btn-action btn-sm" id="btn-wire-edge" style="flex:1;">+ Connect Edge</button>
-          <button type="button" class="btn-danger btn-sm" id="btn-test-cycle" title="Attempt a back-edge to demonstrate Kahn's Acyclic Cycle Guard">Test Cycle Guard</button>
+          <button type="button" class="btn-action btn-sm" id="btn-wire-edge" style="flex:1;">+ Connect</button>
+          <button type="button" class="btn-danger btn-sm" id="btn-test-cycle" title="Attempt a back-edge to demonstrate Kahn's Acyclic Cycle Guard">Test Cycle</button>
         </div>
       </div>`;
     }
@@ -1488,7 +2437,7 @@ PORTAL_JS = r"""
       return `<div class="studio-pane">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
           <h3 style="margin:0;">Edit Node [${esc(node.id)}]</h3>
-          ${node.kind !== 'trigger' ? `<button type="button" class="btn-danger btn-sm" id="btn-del-node">Delete</button>` : ''}
+          ${node.kind !== 'trigger' ? `<button type="button" class="btn-danger btn-xs" id="btn-del-node">Delete</button>` : ''}
         </div>
         <div class="field">
           <label for="ed-node-kind">Block Type</label>
@@ -1508,30 +2457,30 @@ PORTAL_JS = r"""
         </div>
         <div class="form-grid-2">
           <div class="field">
-            <label for="ed-node-out">Output Variable</label>
-            <input type="text" id="ed-node-out" value="${esc(node.output_var || '')}" placeholder="e.g. ledger_df">
+            <label for="ed-node-out">Output Var</label>
+            <input type="text" id="ed-node-out" value="${esc(node.output_var || '')}" placeholder="ledger_df">
           </div>
           ${node.kind === 'merge' ? `<div class="field">
             <label for="ed-node-join">Join Policy</label>
             <select id="ed-node-join">
-              <option value="all" ${node.join_policy !== 'any' ? 'selected' : ''}>ALL (Wait all)</option>
-              <option value="any" ${node.join_policy === 'any' ? 'selected' : ''}>ANY (First ready)</option>
+              <option value="all" ${node.join_policy !== 'any' ? 'selected' : ''}>ALL</option>
+              <option value="any" ${node.join_policy === 'any' ? 'selected' : ''}>ANY</option>
             </select>
           </div>` : `<div class="field">
-            <label for="ed-node-tools">Tools (comma sep)</label>
+            <label for="ed-node-tools">Tools</label>
             <input type="text" id="ed-node-tools" value="${esc((node.tools || []).join(', '))}" placeholder="bigquery_...">
           </div>`}
         </div>
         <button type="button" class="btn-action btn-sm" id="btn-apply-node" style="width:100%;">Apply Node Changes</button>
 
-        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
+        <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;">
         <h3>Connected Edges (${relatedEdges.length})</h3>
         ${relatedEdges.length ? relatedEdges.map(({ e, i }) => `<div class="edge-item">
           <span>${esc(e.from)} → ${esc(e.to)}${e.label ? ` [${esc(e.label)}]` : ''}</span>
-          <button type="button" class="btn-ghost btn-sm" data-del-edge="${i}" aria-label="Remove edge" style="padding:2px 6px;">✕</button>
-        </div>`).join('') : '<p style="font-size:12px;color:var(--text-dim);">No edges connected.</p>'}
+          <button type="button" class="btn-ghost btn-xs" data-del-edge="${i}" aria-label="Remove edge">✕</button>
+        </div>`).join('') : '<p style="font-size:11.5px;color:var(--text-dim);">No edges connected.</p>'}
 
-        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
+        <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;">
         <h3>Skill Metadata</h3>
         <div class="field">
           <label for="ed-skill-name">Slug (kebab-case)</label>
@@ -1539,12 +2488,13 @@ PORTAL_JS = r"""
         </div>
         <div class="field">
           <label for="ed-skill-desc">Description</label>
-          <textarea id="ed-skill-desc" style="min-height:60px;">${esc(s.description || '')}</textarea>
+          <textarea id="ed-skill-desc" style="min-height:58px;">${esc(s.description || '')}</textarea>
         </div>
         <button type="button" class="btn-secondary btn-sm" id="btn-apply-meta" style="width:100%;">Update Metadata</button>
       </div>`;
     }
 
+    /* ========= Main Workspace Renderer ========= */
     function renderMain() {
       const main = document.getElementById('main-view');
       if (!main) return;
@@ -1555,14 +2505,16 @@ PORTAL_JS = r"""
         safeSetHTML(main, `<div class="panel empty-state">
           <h2>Welcome to Google Cloud Skill Viewer &amp; Acyclic DAG Studio</h2>
           <p style="max-width:560px;margin:0 auto 18px;line-height:1.55;">
-            Connect live skills from Google Cloud Agent Registry, Gemini Enterprise Skills Store, local folders, `.zip` bundles, or GitHub URLs — or author a brand-new Acyclic DAG workflow.
+            Connect live skills from Google Cloud Agent Registry, Gemini Enterprise Skills Store, GitHub repositories, local folders, or <code>.zip</code> bundles — or author and publish a new Acyclic DAG skill.
           </p>
           <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
             <button type="button" class="btn-action" id="btn-empty-connect">Connect Skill Sources</button>
+            <button type="button" class="btn-secondary" id="btn-empty-github">Load GitHub Repo</button>
             <button type="button" class="btn-secondary" id="btn-empty-new">+ Create Acyclic DAG</button>
           </div>
         </div>`);
         document.getElementById('btn-empty-connect')?.addEventListener('click', () => openSourcesDialog('agent_registry'));
+        document.getElementById('btn-empty-github')?.addEventListener('click', () => openSourcesDialog('github'));
         document.getElementById('btn-empty-new')?.addEventListener('click', () => openNewSkillDialog());
         return;
       }
@@ -1570,6 +2522,7 @@ PORTAL_JS = r"""
       const dag = s.workflow.dag || validateDagAcyclicJS(s.workflow.nodes, s.workflow.edges);
       const st = overallStatus(s.compliance);
       const selNode = s.workflow.nodes.find(n => n.id === STATE.selectedNodeId) || null;
+      const depModel = buildFilteredDependencyModel();
 
       let tabBody = '';
       if (STATE.activeTab === 'flow') {
@@ -1578,45 +2531,45 @@ PORTAL_JS = r"""
           <div class="canvas-toolbar">
             <div class="legend-row">
               <span class="legend-item"><span class="legend-swatch" style="background:#1A73E8"></span>Trigger</span>
-              <span class="legend-item"><span class="legend-swatch" style="background:#0284C7"></span>Parallel Fan-Out</span>
-              <span class="legend-item"><span class="legend-swatch" style="background:#4F46E5"></span>Fan-In Merge</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#0284C7"></span>Fan-Out</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#4F46E5"></span>Fan-In</span>
               <span class="legend-item"><span class="legend-swatch" style="background:#137333"></span>Tool / Script</span>
               <span class="legend-item"><span class="legend-swatch" style="background:#7C3AED"></span>Sub-Skill</span>
-              <span class="legend-item"><span class="legend-swatch" style="background:#D97706"></span>IF Condition</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#D97706"></span>Condition</span>
               <span class="legend-item"><span class="legend-swatch" style="background:#E37400"></span>Human Gate</span>
             </div>
             <div style="display:flex;gap:6px;align-items:center;">
-              <button type="button" class="btn-secondary btn-sm" id="btn-zoom-out">−</button>
-              <span style="font-size:12px;font-weight:600;min-width:42px;text-align:center;">${Math.round(STATE.zoom * 100)}%</span>
-              <button type="button" class="btn-secondary btn-sm" id="btn-zoom-in">+</button>
-              <button type="button" class="btn-secondary btn-sm" id="btn-zoom-reset">Fit</button>
               <button type="button" class="btn-action btn-sm" id="btn-start-sim">▶ Simulate Dry-Run</button>
             </div>
           </div>
           <div class="svg-stage-wrap">
-            <div class="svg-canvas-box">${renderFlowchartSVG(s.workflow, { skillId: s.id })}</div>
+            <div class="canvas-shell" data-canvas-shell="flow">
+              <div class="svg-canvas-box">${renderFlowchartSVG(s.workflow, { skillId: s.id, zoomKey: 'flow' })}</div>
+              ${renderZoomHudHtml('flow')}
+            </div>
             ${renderInspectorHtml(selNode)}
           </div>`;
       } else if (STATE.activeTab === 'studio') {
         tabBody = `
           ${renderSimBannerHtml(s)}
           <div class="canvas-toolbar">
-            <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;">
-              <span class="badge ${dag.is_acyclic ? 'pass' : 'fail'}">${dag.is_acyclic ? `Acyclic DAG Verified · ${dag.max_depth} Waves · ×${dag.max_parallelism} Parallel` : 'CYCLE DETECTED — Fix Required'}</span>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <span class="badge ${dag.is_acyclic ? 'pass' : 'fail'}">${dag.is_acyclic ? `Acyclic DAG ✓ · ${dag.max_depth}W · ×${dag.max_parallelism}` : 'CYCLE DETECTED'}</span>
               <button type="button" class="btn-secondary btn-sm" id="btn-undo" ${(STATE.undoStacks[s.id] || []).length ? '' : 'disabled'}>↩ Undo</button>
               <button type="button" class="btn-secondary btn-sm" id="btn-redo" ${(STATE.redoStacks[s.id] || []).length ? '' : 'disabled'}>↪ Redo</button>
-              <button type="button" class="btn-secondary btn-sm" id="btn-auto-layout">✨ Auto-Layout DAG</button>
+              <button type="button" class="btn-secondary btn-sm" id="btn-auto-layout">✨ Auto-Layout</button>
               <button type="button" class="btn-action btn-sm" id="btn-start-sim">▶ Dry-Run</button>
             </div>
             <div style="display:flex;gap:6px;">
-              <button type="button" class="btn-secondary btn-sm" id="btn-zoom-out">−</button>
-              <button type="button" class="btn-secondary btn-sm" id="btn-zoom-reset">${Math.round(STATE.zoom * 100)}%</button>
-              <button type="button" class="btn-secondary btn-sm" id="btn-zoom-in">+</button>
+              <button type="button" class="btn-cloud btn-sm" id="btn-studio-publish">☁️ Publish / Update</button>
             </div>
           </div>
           <div class="studio-layout">
             ${renderStudioLeftPane(s)}
-            <div class="svg-canvas-box" style="max-height:74vh;">${renderFlowchartSVG(s.workflow, { skillId: s.id })}</div>
+            <div class="canvas-shell" data-canvas-shell="studio">
+              <div class="svg-canvas-box" style="max-height:75vh;">${renderFlowchartSVG(s.workflow, { skillId: s.id, zoomKey: 'studio' })}</div>
+              ${renderZoomHudHtml('studio')}
+            </div>
             ${renderStudioRightInspector(s)}
           </div>`;
       } else if (STATE.activeTab === 'audit') {
@@ -1628,65 +2581,145 @@ PORTAL_JS = r"""
             </div>
           </div>`).join('');
         tabBody = `
-          <h3 style="margin:0 0 10px;font-size:14px;">Agent Registry &amp; Acyclic DAG Compliance Audit</h3>
-          <div class="compliance-list" style="margin-bottom:20px;">
+          <h3 style="margin:0 0 9px;font-size:13.5px;">Agent Registry &amp; Acyclic DAG Compliance Audit</h3>
+          <div class="compliance-list" style="margin-bottom:18px;">
             ${(s.compliance || []).map(c => `<div class="compliance-row">
               <span class="badge ${c.status.toLowerCase()}">${esc(c.status)}</span>
               <span>${esc(c.rule)}</span>
             </div>`).join('')}
           </div>
-          <h3 style="margin:0 0 10px;font-size:14px;">Topological Execution Waves (${(dag.waves || []).length})</h3>
-          <div class="wave-grid" style="margin-bottom:20px;">${wavesHtml}</div>
+          <h3 style="margin:0 0 9px;font-size:13.5px;">Topological Execution Waves (${(dag.waves || []).length})</h3>
+          <div class="wave-grid" style="margin-bottom:18px;">${wavesHtml}</div>
           <div class="form-grid-2">
             <div>
-              <h3 style="margin:0 0 8px;font-size:14px;">Bound MCP Tools &amp; Scripts (${s.workflow.tools.length})</h3>
-              <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                ${s.workflow.tools.length ? s.workflow.tools.map(t => `<span class="badge pass" style="font-family:monospace;">${esc(t)}</span>`).join('') : '<span style="color:var(--text-dim);font-size:12.5px;">No external tools declared.</span>'}
+              <h3 style="margin:0 0 8px;font-size:13.5px;">Bound MCP Tools &amp; Scripts (${s.workflow.tools.length})</h3>
+              <div style="display:flex;flex-wrap:wrap;gap:5px;">
+                ${s.workflow.tools.length ? s.workflow.tools.map(t => `<span class="badge pass" style="font-family:monospace;">${esc(t)}</span>`).join('') : '<span style="color:var(--text-dim);font-size:12px;">No external tools declared.</span>'}
               </div>
             </div>
             <div>
-              <h3 style="margin:0 0 8px;font-size:14px;">Bundle Files (${(s.files || []).length})</h3>
+              <h3 style="margin:0 0 8px;font-size:13.5px;">Bundle Files (${(s.files || []).length})</h3>
               <div style="display:flex;flex-direction:column;gap:5px;">
                 ${(s.files || []).map(f => `<div class="edge-item"><span>${esc(f.path)}</span><span style="color:var(--text-dim);">${f.size_bytes} B</span></div>`).join('')}
               </div>
             </div>
           </div>`;
       } else if (STATE.activeTab === 'deps') {
+        const allCats = Array.from(new Set(CATALOG.map(c => `${c.category || 'general'}|${c.category_label || 'General & Ops'}`)));
         tabBody = `
-          <p style="margin:0 0 12px;font-size:13px;color:var(--text-muted);">
-            Inter-skill delegation graph across all currently connected sources (Local, Agent Registry, Skills Store, Uploaded, GitHub). Click any skill card to inspect its DAG.
-          </p>
-          <div class="svg-canvas-box">${renderDependencySVG()}</div>`;
-      } else if (STATE.activeTab === 'code') {
-        tabBody = `
-          <div class="form-grid-2">
-            <div>
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                <h3 style="margin:0;font-size:14px;">Mermaid Diagram Source</h3>
-                <button type="button" class="btn-secondary btn-sm" id="btn-copy-mermaid">Copy Mermaid</button>
+          <div class="canvas-toolbar">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <div class="seg-switch" role="tablist" aria-label="Dependency view mode">
+                <button type="button" class="${STATE.depViewMode === 'clustered' ? 'active' : ''}" data-dep-mode="clustered">All Skills (Clustered)</button>
+                <button type="button" class="${STATE.depViewMode === 'connected' ? 'active' : ''}" data-dep-mode="connected">Connected Chains Only (${depModel.connectedIds.length})</button>
               </div>
-              <div class="code-box">${esc(s.workflow.mermaid || '')}</div>
+              <select class="subfilter-select" id="dep-src-filter" style="width:auto;" aria-label="Filter dependency graph by source">
+                <option value="all" ${STATE.depSourceFilter === 'all' ? 'selected' : ''}>All Sources</option>
+                <option value="agent_registry" ${STATE.depSourceFilter === 'agent_registry' ? 'selected' : ''}>Agent Registry</option>
+                <option value="skills_store" ${STATE.depSourceFilter === 'skills_store' ? 'selected' : ''}>Skills Store</option>
+                <option value="github" ${STATE.depSourceFilter === 'github' ? 'selected' : ''}>GitHub</option>
+                <option value="local" ${STATE.depSourceFilter === 'local' ? 'selected' : ''}>Local</option>
+                <option value="upload" ${STATE.depSourceFilter === 'upload' ? 'selected' : ''}>Uploaded</option>
+              </select>
+              <select class="subfilter-select" id="dep-cat-filter" style="width:auto;" aria-label="Filter dependency graph by category">
+                <option value="all">All Domains</option>
+                ${allCats.map(entry => {
+                  const [ck, cl] = entry.split('|');
+                  return `<option value="${esc(ck)}" ${STATE.depCategoryFilter === ck ? 'selected' : ''}>${esc(cl)}</option>`;
+                }).join('')}
+              </select>
+              <input type="search" id="dep-search-input" class="subfilter-select" style="width:160px;" value="${esc(STATE.depSearch)}" placeholder="Highlight skill…">
+              <button type="button" class="trait-pill ${STATE.depShowExternal ? 'active' : ''}" id="btn-dep-toggle-ext" title="Toggle external sub-skill references not loaded in workspace">External Refs (${depModel.externalEdgeCount})</button>
             </div>
-            <div>
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-                <h3 style="margin:0;font-size:14px;">SKILL.md (Pro-Code Bidirectional)</h3>
-                <div style="display:flex;gap:6px;">
-                  <button type="button" class="btn-secondary btn-sm" id="btn-copy-md">Copy SKILL.md</button>
-                  <button type="button" class="btn-action btn-sm" id="btn-recompile-md">Compile → DAG</button>
+            <div class="legend-row">
+              <span class="legend-item"><span class="legend-swatch" style="background:#1A73E8"></span>Agent Registry</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#7C3AED"></span>Skills Store</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#0284C7"></span>GitHub</span>
+              <span class="legend-item"><span class="legend-swatch" style="background:#137333"></span>Local</span>
+            </div>
+          </div>
+          <div class="svg-stage-wrap">
+            <div class="canvas-shell" data-canvas-shell="deps">
+              <div class="svg-canvas-box">${renderDependencySVG(depModel)}</div>
+              ${renderZoomHudHtml('deps')}
+            </div>
+            ${renderDependencyInspector(depModel)}
+          </div>`;
+      } else if (STATE.activeTab === 'code') {
+        const curMermaid = STATE.mermaidDraftBySkill[s.id] !== undefined
+          ? STATE.mermaidDraftBySkill[s.id]
+          : (s.workflow.mermaid || renderMermaidClient(s.workflow.nodes, s.workflow.edges, STATE.mermaidDir));
+        const compiledMmd = compileMermaidSourceJS(curMermaid, STATE.mermaidDir);
+        const mmdSvg = renderCompiledMermaidSVG(compiledMmd, getZoom('mermaid'));
+
+        const visualPanel = `
+          <div>
+            <div class="canvas-toolbar" style="margin-bottom:8px;">
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <span class="badge ${compiledMmd.dag.is_acyclic ? 'pass' : 'fail'}">
+                  ${compiledMmd.dag.is_acyclic ? `Compiled ✓ · ${compiledMmd.nodes.length} nodes · ${compiledMmd.edges.length} edges` : 'Cycle in Mermaid'}
+                </span>
+                <div class="seg-switch">
+                  <button type="button" class="${STATE.mermaidDir === 'TD' ? 'active' : ''}" data-mmd-dir="TD">TD Top-Down</button>
+                  <button type="button" class="${STATE.mermaidDir === 'LR' ? 'active' : ''}" data-mmd-dir="LR">LR Left-Right</button>
                 </div>
               </div>
-              <textarea id="pro-code-md" class="code-box" style="width:100%;height:460px;resize:vertical;">${esc(s.full_skill_md || '')}</textarea>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn-secondary btn-xs" id="btn-export-mmd-svg">Export .svg</button>
+              </div>
+            </div>
+            ${compiledMmd.errors.length ? `<div class="mermaid-error-box">${esc(compiledMmd.errors.slice(0, 3).join(' · '))}</div>` : ''}
+            <div class="canvas-shell" data-canvas-shell="mermaid">
+              <div class="svg-canvas-box" style="min-height:460px;">${mmdSvg}</div>
+              ${renderZoomHudHtml('mermaid')}
             </div>
           </div>`;
+
+        const editorPanel = `
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
+              <h3 style="margin:0;font-size:13px;">Mermaid Graph Source</h3>
+              <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                <button type="button" class="btn-secondary btn-xs" id="btn-copy-mermaid">Copy Mermaid</button>
+                <button type="button" class="btn-action btn-xs" id="btn-compile-mermaid">▶ Compile SVG</button>
+                <button type="button" class="btn-cloud btn-xs" id="btn-sync-mmd-dag" title="Push compiled Mermaid nodes & edges into the Skill DAG Studio">Sync → DAG</button>
+              </div>
+            </div>
+            <textarea id="mermaid-editor" class="code-box" style="width:100%;height:460px;resize:vertical;">${esc(curMermaid)}</textarea>
+          </div>`;
+
+        const skillMdPanel = `
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+              <h3 style="margin:0;font-size:13.5px;">SKILL.md (Pro-Code Bidirectional Editor)</h3>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn-secondary btn-sm" id="btn-copy-md">Copy SKILL.md</button>
+                <button type="button" class="btn-action btn-sm" id="btn-recompile-md">Compile SKILL.md → DAG</button>
+              </div>
+            </div>
+            <textarea id="pro-code-md" class="code-box" style="width:100%;height:480px;resize:vertical;">${esc(s.full_skill_md || '')}</textarea>
+          </div>`;
+
+        tabBody = `
+          <div class="canvas-toolbar" style="margin-bottom:12px;">
+            <div class="seg-switch" role="tablist" aria-label="Mermaid and SKILL.md layout">
+              <button type="button" class="${STATE.codeSubView === 'split' ? 'active' : ''}" data-code-view="split">✨ Mermaid Visual Compiler</button>
+              <button type="button" class="${STATE.codeSubView === 'visual' ? 'active' : ''}" data-code-view="visual">Full-Width Compiled Graph</button>
+              <button type="button" class="${STATE.codeSubView === 'skillmd' ? 'active' : ''}" data-code-view="skillmd">Pro-Code SKILL.md</button>
+            </div>
+            <span style="font-size:11.5px;color:var(--text-dim);">Zero-CDN live Mermaid compiler — edit syntax, toggle TD/LR, export SVG, or sync to DAG Studio.</span>
+          </div>
+          ${STATE.codeSubView === 'split' ? `<div class="mermaid-split">${visualPanel}${editorPanel}</div>` : STATE.codeSubView === 'visual' ? visualPanel : skillMdPanel}`;
       }
 
       const markup = `
-        <div class="panel">
+        <div class="panel header-panel">
           <div class="header-top">
-            <div>
+            <div style="min-width:0;flex:1;">
               <h2 class="skill-heading">
                 <code>/${esc(s.name || s.id)}</code>
                 ${sourceMetaBadge(s)}
+                <span class="cat-pill">${esc(s.category_label || 'General')}</span>
                 <span class="badge ${st.toLowerCase()}">${st}</span>
                 <span class="badge ${dag.is_acyclic ? 'pass' : 'fail'}">${dag.is_acyclic ? 'Acyclic DAG ✓' : 'Cycle Detected ✗'}</span>
               </h2>
@@ -1702,6 +2735,7 @@ PORTAL_JS = r"""
                 <button type="button" class="${STATE.activeTab !== 'studio' ? 'active' : ''}" id="btn-mode-view">Explorer</button>
                 <button type="button" class="${STATE.activeTab === 'studio' ? 'active' : ''}" id="btn-mode-studio">DAG Studio</button>
               </div>
+              <button type="button" class="btn-cloud btn-sm" id="btn-publish-cloud" title="Create or update this skill in Google Cloud Agent Registry or Gemini Enterprise Skills Store">☁️ Publish / Update</button>
               <button type="button" class="btn-secondary btn-sm" id="btn-dl-md">SKILL.md</button>
               <button type="button" class="btn-action btn-sm" id="btn-dl-zip">Export .zip</button>
               <button type="button" class="btn-secondary btn-sm" id="btn-dup-skill">Duplicate</button>
@@ -1709,24 +2743,25 @@ PORTAL_JS = r"""
               ${CAPS.writable ? `<button type="button" class="btn-danger btn-sm" id="btn-del-skill">Delete</button>` : ''}
             </div>
           </div>
-        </div>
 
-        <div class="dag-kpi-row">
-          <div class="dag-kpi"><div class="dag-kpi-label">DAG Status</div><div class="dag-kpi-val ${dag.is_acyclic ? 'ok' : 'bad'}">${dag.is_acyclic ? 'Acyclic ✓' : 'Cyclic ✗'}</div></div>
-          <div class="dag-kpi"><div class="dag-kpi-label">Topological Waves</div><div class="dag-kpi-val">${dag.max_depth || 0} waves</div></div>
-          <div class="dag-kpi"><div class="dag-kpi-label">Max Parallelism</div><div class="dag-kpi-val">×${dag.max_parallelism || 0}</div></div>
-          <div class="dag-kpi"><div class="dag-kpi-label">Fan-In Merges</div><div class="dag-kpi-val">${(dag.fan_in_nodes || []).length}</div></div>
-          <div class="dag-kpi"><div class="dag-kpi-label">Human Gates</div><div class="dag-kpi-val">${s.workflow.stats.hitl_gates || 0}</div></div>
-          <div class="dag-kpi"><div class="dag-kpi-label">Tools &amp; Sub-Skills</div><div class="dag-kpi-val">${s.workflow.tools.length} · ${s.workflow.subskills.length}</div></div>
+          <div class="metrics-strip">
+            <div class="metric-cell"><span class="metric-lbl">DAG</span><span class="metric-val ${dag.is_acyclic ? 'ok' : 'bad'}">${dag.is_acyclic ? 'Acyclic ✓' : 'Cyclic ✗'}</span></div>
+            <div class="metric-cell"><span class="metric-lbl">Waves</span><span class="metric-val">${dag.max_depth || 0}</span></div>
+            <div class="metric-cell"><span class="metric-lbl">Max Parallel</span><span class="metric-val">×${dag.max_parallelism || 0}</span></div>
+            <div class="metric-cell"><span class="metric-lbl">Fan-In</span><span class="metric-val">${(dag.fan_in_nodes || []).length}</span></div>
+            <div class="metric-cell"><span class="metric-lbl">Human Gates</span><span class="metric-val">${s.workflow.stats.hitl_gates || 0}</span></div>
+            <div class="metric-cell"><span class="metric-lbl">Tools · Sub-Skills</span><span class="metric-val">${s.workflow.tools.length} · ${s.workflow.subskills.length}</span></div>
+            <div class="metric-cell"><span class="metric-lbl">Files</span><span class="metric-val">${(s.files || []).length}</span></div>
+          </div>
         </div>
 
         <div class="panel">
           <div class="tabs" role="tablist">
-            <button type="button" class="tab-btn ${STATE.activeTab === 'flow' ? 'active' : ''}" data-tab="flow">Acyclic DAG Flow</button>
+            <button type="button" class="tab-btn ${STATE.activeTab === 'flow' ? 'active' : ''}" data-tab="flow">Acyclic DAG Flow <span class="tab-count">${s.workflow.nodes.length}</span></button>
             <button type="button" class="tab-btn ${STATE.activeTab === 'studio' ? 'active' : ''}" data-tab="studio">Visual DAG Studio</button>
-            <button type="button" class="tab-btn ${STATE.activeTab === 'audit' ? 'active' : ''}" data-tab="audit">Tools &amp; Compliance</button>
-            <button type="button" class="tab-btn ${STATE.activeTab === 'deps' ? 'active' : ''}" data-tab="deps">Dependency Graph</button>
-            <button type="button" class="tab-btn ${STATE.activeTab === 'code' ? 'active' : ''}" data-tab="code">Mermaid &amp; SKILL.md</button>
+            <button type="button" class="tab-btn ${STATE.activeTab === 'deps' ? 'active' : ''}" data-tab="deps">Dependency Graph <span class="tab-count">${depModel.edges.length}</span></button>
+            <button type="button" class="tab-btn ${STATE.activeTab === 'code' ? 'active' : ''}" data-tab="code">Mermaid Compiler &amp; SKILL.md</button>
+            <button type="button" class="tab-btn ${STATE.activeTab === 'audit' ? 'active' : ''}" data-tab="audit">Compliance &amp; Files <span class="tab-count">${st}</span></button>
           </div>
           ${tabBody}
         </div>`;
@@ -1736,6 +2771,8 @@ PORTAL_JS = r"""
     }
 
     function wireMainEvents(main, s) {
+      wireZoomControls(main);
+
       main.querySelectorAll('[data-tab]').forEach(btn => {
         btn.addEventListener('click', () => {
           STATE.activeTab = btn.dataset.tab;
@@ -1744,16 +2781,15 @@ PORTAL_JS = r"""
       });
       document.getElementById('btn-mode-view')?.addEventListener('click', () => { STATE.activeTab = 'flow'; renderMain(); });
       document.getElementById('btn-mode-studio')?.addEventListener('click', () => { STATE.activeTab = 'studio'; renderMain(); });
+      document.getElementById('btn-publish-cloud')?.addEventListener('click', () => openPublishDialog(s));
+      document.getElementById('btn-studio-publish')?.addEventListener('click', () => openPublishDialog(s));
       document.getElementById('btn-dl-md')?.addEventListener('click', () => downloadSkillMarkdown(s));
       document.getElementById('btn-dl-zip')?.addEventListener('click', () => downloadSkillZip(s));
       document.getElementById('btn-dup-skill')?.addEventListener('click', () => duplicateActiveSkill(s));
       document.getElementById('btn-save-skill')?.addEventListener('click', () => saveActiveSkill(s));
       document.getElementById('btn-del-skill')?.addEventListener('click', () => openDeleteDialog(s));
 
-      // Zoom & Simulator
-      document.getElementById('btn-zoom-in')?.addEventListener('click', () => { STATE.zoom = Math.min(1.6, +(STATE.zoom + 0.15).toFixed(2)); renderMain(); });
-      document.getElementById('btn-zoom-out')?.addEventListener('click', () => { STATE.zoom = Math.max(0.55, +(STATE.zoom - 0.15).toFixed(2)); renderMain(); });
-      document.getElementById('btn-zoom-reset')?.addEventListener('click', () => { STATE.zoom = 1; renderMain(); });
+      // Simulator
       document.getElementById('btn-start-sim')?.addEventListener('click', () => startSimulation(s));
       document.getElementById('btn-sim-stop')?.addEventListener('click', () => stopSimulation());
       document.getElementById('btn-sim-next')?.addEventListener('click', () => advanceSimulation(s));
@@ -1766,24 +2802,73 @@ PORTAL_JS = r"""
       // SVG Node selection
       main.querySelectorAll('.flow-node').forEach(g => {
         g.addEventListener('click', () => {
-          main.querySelectorAll('.flow-node.selected').forEach(x => x.classList.remove('selected'));
-          g.classList.add('selected');
           STATE.selectedNodeId = g.dataset.nodeId;
           renderMain();
         });
       });
 
-      // Dependency Graph navigation
+      // Dependency Graph interactive focus, filters & navigation
+      main.querySelectorAll('[data-dep-mode]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          STATE.depViewMode = btn.dataset.depMode;
+          renderMain();
+        });
+      });
+      document.getElementById('dep-src-filter')?.addEventListener('change', (ev) => {
+        STATE.depSourceFilter = ev.target.value;
+        renderMain();
+      });
+      document.getElementById('dep-cat-filter')?.addEventListener('change', (ev) => {
+        STATE.depCategoryFilter = ev.target.value;
+        renderMain();
+      });
+      document.getElementById('dep-search-input')?.addEventListener('input', (ev) => {
+        STATE.depSearch = ev.target.value;
+        renderMain();
+      });
+      document.getElementById('btn-dep-toggle-ext')?.addEventListener('click', () => {
+        STATE.depShowExternal = !STATE.depShowExternal;
+        renderMain();
+      });
+      function scrollFocusedDepIntoView() {
+        requestAnimationFrame(() => {
+          const box = document.querySelector('[data-canvas-shell="deps"] .svg-canvas-box');
+          const el = box?.querySelector('.dep-node.focus-center');
+          if (!box || !el) return;
+          const bRect = box.getBoundingClientRect();
+          const eRect = el.getBoundingClientRect();
+          const targetLeft = box.scrollLeft + (eRect.left - bRect.left) - (bRect.width - eRect.width) / 2;
+          const targetTop = box.scrollTop + (eRect.top - bRect.top) - (bRect.height - eRect.height) / 2;
+          box.scrollTo({ left: Math.max(0, targetLeft), top: Math.max(0, targetTop), behavior: 'smooth' });
+        });
+      }
       main.querySelectorAll('.dep-node').forEach(g => {
         g.addEventListener('click', () => {
-          const targetId = g.dataset.depId;
-          if (CATALOG.some(c => c.id === targetId)) {
-            STATE.activeId = targetId;
-            STATE.activeTab = 'flow';
-            STATE.selectedNodeId = null;
-            renderAll();
-          }
+          const tid = g.dataset.depId;
+          STATE.depFocusId = STATE.depFocusId === tid ? null : tid;
+          renderMain();
+          if (STATE.depFocusId) scrollFocusedDepIntoView();
         });
+      });
+      document.getElementById('btn-dep-clear-focus')?.addEventListener('click', () => {
+        STATE.depFocusId = null;
+        renderMain();
+      });
+      main.querySelectorAll('[data-dep-jump]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          STATE.depFocusId = btn.dataset.depJump;
+          renderMain();
+          scrollFocusedDepIntoView();
+        });
+      });
+      document.getElementById('btn-dep-open-skill')?.addEventListener('click', (ev) => {
+        const oid = ev.currentTarget.dataset.openId;
+        if (CATALOG.some(c => c.id === oid)) {
+          STATE.activeId = oid;
+          STATE.activeTab = 'flow';
+          STATE.selectedNodeId = null;
+          renderAll();
+        }
       });
 
       // Studio Palette & Edge Wiring
@@ -1807,9 +2892,7 @@ PORTAL_JS = r"""
         const dag = s.workflow.dag || validateDagAcyclicJS(s.workflow.nodes, s.workflow.edges);
         const last = dag.sinks && dag.sinks.length ? dag.sinks[0] : (s.workflow.nodes[s.workflow.nodes.length - 1]?.id);
         const firstNonTrig = (dag.topo_order || []).find(id => id !== 'TRIG') || 'TRIG';
-        if (last && firstNonTrig) {
-          addEdgeWithCycleGuard(s, last, firstNonTrig, 'CYCLE_TEST');
-        }
+        if (last && firstNonTrig) addEdgeWithCycleGuard(s, last, firstNonTrig, 'CYCLE_TEST');
       });
 
       // Node & Metadata Editor
@@ -1855,10 +2938,77 @@ PORTAL_JS = r"""
         renderAll();
       });
 
-      // Code & Honest Clipboard Feedback
+      // Mermaid Compiler & Pro-Code SKILL.md controls
+      main.querySelectorAll('[data-code-view]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          STATE.codeSubView = btn.dataset.codeView;
+          renderMain();
+        });
+      });
+      main.querySelectorAll('[data-mmd-dir]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          STATE.mermaidDir = btn.dataset.mmdDir;
+          const ed = document.getElementById('mermaid-editor');
+          if (ed) {
+            const updated = ed.value.replace(/^(flowchart|graph)\s+(TD|TB|LR|RL|BT)/im, `flowchart ${STATE.mermaidDir}`);
+            STATE.mermaidDraftBySkill[s.id] = updated;
+          }
+          renderMain();
+        });
+      });
+      document.getElementById('btn-compile-mermaid')?.addEventListener('click', () => {
+        const ed = document.getElementById('mermaid-editor');
+        if (ed) STATE.mermaidDraftBySkill[s.id] = ed.value;
+        showToast('ok', 'Compiled Mermaid diagram to interactive SVG');
+        renderMain();
+      });
+      document.getElementById('btn-sync-mmd-dag')?.addEventListener('click', () => {
+        const ed = document.getElementById('mermaid-editor');
+        const src = ed ? ed.value : (STATE.mermaidDraftBySkill[s.id] || s.workflow.mermaid || '');
+        const compiled = compileMermaidSourceJS(src, STATE.mermaidDir);
+        if (!compiled.nodes.length) {
+          showToast('err', 'Mermaid source has no valid nodes to sync.');
+          return;
+        }
+        if (!compiled.dag.is_acyclic) {
+          const cyc = compiled.dag.cycles.length ? compiled.dag.cycles[0].join(' → ') : 'cycle';
+          showToast('err', `Cannot sync cyclic Mermaid graph into Acyclic DAG: ${cyc}`);
+          return;
+        }
+        pushUndoSnapshot(s);
+        const oldById = {};
+        (s.workflow.nodes || []).forEach(n => { oldById[n.id] = n; });
+        s.workflow.nodes = compiled.nodes.map(cn => {
+          const prev = oldById[cn.id] || {};
+          return {
+            id: cn.id,
+            kind: cn.kind || prev.kind || 'step',
+            phase: cn.subgraph || prev.phase || '1. Workflow',
+            label: cn.label || prev.label || cn.id,
+            detail: prev.detail || cn.label || cn.id,
+            tools: prev.tools || [],
+            subskills: prev.subskills || [],
+            output_var: prev.output_var || '',
+            join_policy: prev.join_policy || (cn.kind === 'merge' ? 'all' : ''),
+          };
+        });
+        s.workflow.edges = compiled.edges.map(ce => ({ from: ce.from, to: ce.to, label: ce.label || '' }));
+        recomputeSkillDerived(s);
+        showToast('ok', `Synced ${compiled.nodes.length} Mermaid nodes into Acyclic DAG Studio`);
+        renderAll();
+      });
+      document.getElementById('btn-export-mmd-svg')?.addEventListener('click', () => {
+        const svgEl = document.getElementById('mermaid-compiled-svg');
+        if (!svgEl) return;
+        const clone = svgEl.cloneNode(true);
+        clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        triggerDownloadBlob(new Blob([clone.outerHTML], { type: 'image/svg+xml;charset=utf-8' }), `${s.name || s.id}-mermaid.svg`);
+        showToast('ok', `Exported ${s.name || s.id}-mermaid.svg`);
+      });
       document.getElementById('btn-copy-mermaid')?.addEventListener('click', () => {
         const btn = document.getElementById('btn-copy-mermaid');
-        navigator.clipboard.writeText(s.workflow.mermaid).then(
+        const txt = document.getElementById('mermaid-editor')?.value || s.workflow.mermaid || '';
+        navigator.clipboard.writeText(txt).then(
           () => { if (btn) btn.textContent = 'Copied!'; showToast('ok', 'Mermaid diagram copied to clipboard'); setTimeout(() => { if (btn) btn.textContent = 'Copy Mermaid'; }, 1800); },
           () => { showToast('err', 'Clipboard copy denied by browser'); }
         );
@@ -1876,7 +3026,7 @@ PORTAL_JS = r"""
       });
     }
 
-    /* ========= Dialogs (New DAG, Connect Sources Hub, Delete) ========= */
+    /* ========= Dialogs (Connect Hub, Publish to Cloud, New DAG, Delete) ========= */
     function renderTemplateCards() {
       const box = document.getElementById('template-grid');
       if (!box) return;
@@ -1895,9 +3045,8 @@ PORTAL_JS = r"""
 
     function openNewSkillDialog() {
       renderTemplateCards();
-      const dlg = document.getElementById('dlg-new-skill');
       document.getElementById('form-new-skill')?.reset();
-      dlg?.showModal();
+      document.getElementById('dlg-new-skill')?.showModal();
     }
 
     function selectConnTab(tabKey) {
@@ -1909,17 +3058,54 @@ PORTAL_JS = r"""
     function openSourcesDialog(initialTab = 'agent_registry') {
       const defs = CAPS.defaults || {};
       const arProj = document.getElementById('conn-ar-project');
-      const arLoc = document.getElementById('conn-ar-location');
       const stProj = document.getElementById('conn-store-project');
-      const stEng = document.getElementById('conn-store-engine');
       const locDir = document.getElementById('conn-local-dir');
       if (arProj && !arProj.value) arProj.value = defs.project || 'sobi-1';
-      if (arLoc && !arLoc.value) arLoc.value = defs.location || 'global';
       if (stProj && !stProj.value) stProj.value = defs.project || 'sobi-1';
-      if (stEng && !stEng.value) stEng.value = defs.engine_id || 'global-gemini-enterprise';
       if (locDir && !locDir.value) locDir.value = defs.skills_dir || '';
       selectConnTab(initialTab);
       document.getElementById('dlg-sources')?.showModal();
+      if (initialTab === 'agent_registry' || initialTab === 'skills_store') {
+        discoverGcpSources((arProj?.value || defs.project || 'sobi-1'), false);
+      }
+    }
+
+    function updatePublishTargetVisibility() {
+      const showEngine = STATE.publishTargetKey === 'skills_store' || STATE.publishTargetKey === 'both';
+      const engW = document.getElementById('pub-engine-wrap');
+      const scW = document.getElementById('pub-scope-wrap');
+      if (engW) engW.style.display = showEngine ? 'block' : 'none';
+      if (scW) scW.style.display = showEngine ? 'block' : 'none';
+    }
+
+    function openPublishDialog(s) {
+      if (!s) return;
+      recomputeSkillDerived(s);
+      const defs = CAPS.defaults || {};
+      const projEl = document.getElementById('pub-project');
+      if (projEl && !projEl.value) projEl.value = defs.project || 'sobi-1';
+
+      const dag = s.workflow.dag || {};
+      const st = overallStatus(s.compliance);
+      const isUpdate = Boolean(s.registry_resource && s.registry_resource.includes('/skills/private-'));
+      const pf = document.getElementById('pub-preflight-bar');
+      safeSetHTML(pf, `
+        <div class="discover-counts">
+          <strong>/${esc(s.name || s.id)}</strong>
+          <span class="badge ${dag.is_acyclic ? 'pass' : 'fail'}">${dag.is_acyclic ? 'Acyclic DAG ✓' : 'Cyclic (Blocked)'}</span>
+          <span class="badge ${st.toLowerCase()}">${st}</span>
+          <span class="badge ${isUpdate ? 'info' : 'purple'}">${isUpdate ? 'Update Existing Revision' : 'Create / Upsert in Cloud'}</span>
+        </div>
+      `);
+      const resBox = document.getElementById('pub-result-box');
+      if (resBox) { resBox.style.display = 'none'; resBox.textContent = ''; }
+      const submitBtn = document.getElementById('btn-submit-publish');
+      if (submitBtn) submitBtn.disabled = !dag.is_acyclic;
+
+      document.querySelectorAll('[data-pub-target]').forEach(c => c.classList.toggle('selected', c.dataset.pubTarget === STATE.publishTargetKey));
+      updatePublishTargetVisibility();
+      document.getElementById('dlg-publish')?.showModal();
+      discoverGcpSources(projEl?.value || defs.project || 'sobi-1', false);
     }
 
     function openDeleteDialog(s) {
@@ -1941,7 +3127,7 @@ PORTAL_JS = r"""
         btn.addEventListener('click', () => document.getElementById(btn.dataset.closeDialog)?.close());
       });
 
-      // Deferred validation fallback class for older browsers
+      // Deferred validation fallback
       document.querySelectorAll('input[required], textarea[required]').forEach(el => {
         el.addEventListener('blur', () => {
           el.classList.toggle('user-invalid-fallback', !el.checkValidity());
@@ -1951,6 +3137,7 @@ PORTAL_JS = r"""
       // Topbar buttons
       document.getElementById('btn-connect-sources')?.addEventListener('click', () => openSourcesDialog('agent_registry'));
       document.getElementById('btn-source-status')?.addEventListener('click', () => openSourcesDialog('agent_registry'));
+      document.getElementById('btn-quick-github')?.addEventListener('click', () => openSourcesDialog('github'));
       document.getElementById('btn-quick-upload')?.addEventListener('click', () => openSourcesDialog('upload'));
       document.getElementById('btn-new-skill')?.addEventListener('click', () => openNewSkillDialog());
 
@@ -1960,7 +3147,32 @@ PORTAL_JS = r"""
         renderSidebar();
       });
 
-      // Connector Hub tabs & Skills Store cards
+      // Discovery triggers
+      document.getElementById('btn-discover-ar')?.addEventListener('click', () => {
+        discoverGcpSources(document.getElementById('conn-ar-project')?.value, true);
+      });
+      document.getElementById('btn-discover-store')?.addEventListener('click', () => {
+        discoverGcpSources(document.getElementById('conn-store-project')?.value, true);
+      });
+      document.getElementById('btn-discover-pub')?.addEventListener('click', () => {
+        discoverGcpSources(document.getElementById('pub-project')?.value, true);
+      });
+
+      // Sync location automatically when selecting a discovered Gemini Enterprise Engine
+      document.getElementById('conn-store-engine')?.addEventListener('change', (ev) => {
+        const opt = ev.target.selectedOptions?.[0];
+        const loc = opt?.dataset?.loc;
+        const locSel = document.getElementById('conn-store-location');
+        if (loc && locSel && Array.from(locSel.options).some(o => o.value === loc)) locSel.value = loc;
+      });
+      document.getElementById('pub-engine')?.addEventListener('change', (ev) => {
+        const opt = ev.target.selectedOptions?.[0];
+        const loc = opt?.dataset?.loc;
+        const locSel = document.getElementById('pub-location');
+        if (loc && locSel && Array.from(locSel.options).some(o => o.value === loc)) locSel.value = loc;
+      });
+
+      // Connector Hub tabs & Store cards
       document.querySelectorAll('.conn-tab').forEach(btn => {
         btn.addEventListener('click', () => selectConnTab(btn.dataset.connTab));
       });
@@ -1968,8 +3180,28 @@ PORTAL_JS = r"""
         card.addEventListener('click', () => {
           STATE.storeCatalogKey = card.dataset.storeCat;
           document.querySelectorAll('[data-store-cat]').forEach(c => c.classList.toggle('selected', c.dataset.storeCat === STATE.storeCatalogKey));
+          const isEng = STATE.storeCatalogKey === 'gemini_engine';
           const engWrap = document.getElementById('conn-store-engine-wrap');
-          if (engWrap) engWrap.style.display = STATE.storeCatalogKey === 'gemini_engine' ? 'block' : 'none';
+          const custWrap = document.getElementById('conn-store-custom-engine-wrap');
+          if (engWrap) engWrap.style.display = isEng ? 'block' : 'none';
+          if (custWrap) custWrap.style.display = isEng ? 'block' : 'none';
+        });
+      });
+
+      // Publish Target Cards
+      document.querySelectorAll('[data-pub-target]').forEach(card => {
+        card.addEventListener('click', () => {
+          STATE.publishTargetKey = card.dataset.pubTarget;
+          document.querySelectorAll('[data-pub-target]').forEach(c => c.classList.toggle('selected', c.dataset.pubTarget === STATE.publishTargetKey));
+          updatePublishTargetVisibility();
+        });
+      });
+
+      // GitHub URL Presets
+      document.querySelectorAll('[data-url-preset]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const inp = document.getElementById('conn-url-input');
+          if (inp) inp.value = btn.dataset.urlPreset;
         });
       });
 
@@ -1986,8 +3218,9 @@ PORTAL_JS = r"""
             project: document.getElementById('conn-ar-project').value.trim(),
             location: document.getElementById('conn-ar-location').value.trim() || 'global',
             scope: document.getElementById('conn-ar-scope').value,
+            category: document.getElementById('conn-ar-category').value,
             query: document.getElementById('conn-ar-query').value.trim(),
-            limit: Number(document.getElementById('conn-ar-limit').value || 16),
+            limit: Number(document.getElementById('conn-ar-limit').value || 24),
           };
           const mode = document.getElementById('conn-ar-mode').value;
           const res = await fetch('/api/sources/connect', {
@@ -1999,7 +3232,7 @@ PORTAL_JS = r"""
           if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
           mergeSkillsIntoWorkspace(data.skills, mode);
           const cc = data.catalog_counts || {};
-          showToast('ok', `Connected to Agent Registry: loaded ${data.skills.length} skill(s) (Project catalog: ${cc.private || 0} private · ${cc.gemini_enterprise || 0} GE Store · ${cc.google_cloud || 0} GCP)`);
+          showToast('ok', `Loaded ${data.skills.length} skill(s) from Agent Registry (${cc.private || 0} private · ${cc.gemini_enterprise || 0} GE Store · ${cc.google_cloud || 0} GCP)`);
           document.getElementById('dlg-sources')?.close();
         } catch (err) {
           showToast('err', `Agent Registry connection failed: ${err.message}`);
@@ -2009,7 +3242,7 @@ PORTAL_JS = r"""
         }
       });
 
-      // Connect: Skills Store
+      // Connect: Skills Store & Gemini Enterprise Engine
       document.getElementById('form-conn-store')?.addEventListener('submit', async (ev) => {
         ev.preventDefault();
         const btn = document.getElementById('btn-submit-store');
@@ -2017,14 +3250,18 @@ PORTAL_JS = r"""
         if (btn) btn.disabled = true;
         if (statusEl) statusEl.textContent = 'Fetching curated catalog from Skills Store…';
         try {
+          const customEng = document.getElementById('conn-store-engine-custom')?.value.trim();
+          const selEng = document.getElementById('conn-store-engine')?.value.trim();
           const payload = {
             source: 'skills_store',
             catalog: STATE.storeCatalogKey,
             project: document.getElementById('conn-store-project').value.trim(),
-            location: 'global',
-            engine_id: document.getElementById('conn-store-engine').value.trim() || 'global-gemini-enterprise',
+            location: document.getElementById('conn-store-location').value.trim() || 'global',
+            engine_id: customEng || selEng || 'global-gemini-enterprise',
+            publisher_filter: document.getElementById('conn-store-pub')?.value || 'all',
+            category: document.getElementById('conn-store-category')?.value || 'all',
             query: document.getElementById('conn-store-query').value.trim(),
-            limit: Number(document.getElementById('conn-store-limit').value || 16),
+            limit: Number(document.getElementById('conn-store-limit').value || 24),
           };
           const mode = document.getElementById('conn-store-mode').value;
           const res = await fetch('/api/sources/connect', {
@@ -2039,6 +3276,105 @@ PORTAL_JS = r"""
           document.getElementById('dlg-sources')?.close();
         } catch (err) {
           showToast('err', `Skills Store connection failed: ${err.message}`);
+          if (statusEl) statusEl.textContent = err.message;
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+
+      // Publish / Update Skill in Agent Registry or Gemini Enterprise Skills Store
+      document.getElementById('form-publish-skill')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const s = getActiveSkill();
+        if (!s) return;
+        recomputeSkillDerived(s);
+        const btn = document.getElementById('btn-submit-publish');
+        const resBox = document.getElementById('pub-result-box');
+        if (btn) { btn.disabled = true; btn.textContent = 'Publishing…'; }
+        if (resBox) {
+          resBox.style.display = 'block';
+          resBox.style.background = 'var(--tint-blue-bg)';
+          resBox.style.border = '1px solid var(--tint-blue-bd)';
+          resBox.style.color = 'var(--gcp-blue)';
+          resBox.textContent = 'Validating Acyclic DAG, packaging .zip archive, and pushing to Google Cloud…';
+        }
+        try {
+          const payload = {
+            target: STATE.publishTargetKey,
+            project: document.getElementById('pub-project').value.trim(),
+            location: document.getElementById('pub-location').value.trim() || 'global',
+            engine_id: document.getElementById('pub-engine')?.value.trim() || 'global-gemini-enterprise',
+            sharing_scope: document.getElementById('pub-scope')?.value || 'ALL_USERS',
+            name: s.name || s.id,
+            description: s.description || '',
+            full_skill_md: s.full_skill_md || '',
+            nodes: s.workflow.nodes,
+            edges: s.workflow.edges,
+            extra_files: s.extra_files || [],
+            registry_resource: s.registry_resource || '',
+          };
+          const res = await fetch('/api/sources/publish', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          const r = data.result || {};
+          const lines = [];
+          if (r.agent_registry) {
+            s.registry_resource = r.agent_registry.resource || s.registry_resource;
+            lines.push(`✓ Agent Registry (${r.agent_registry.action}): ${r.agent_registry.resource}${r.agent_registry.revision_id ? ` · rev ${r.agent_registry.revision_id}` : ''}`);
+          }
+          if (r.skills_store) {
+            lines.push(`✓ Gemini Enterprise Store (${r.skills_store.action}): ${r.skills_store.engine_id} (${r.skills_store.location}) · ${r.skills_store.sharing_scope}`);
+          }
+          if (r.warnings && r.warnings.length) lines.push(`⚠ ${r.warnings.join(' | ')}`);
+          STATE.dirtyIds.delete(s.id);
+          if (resBox) {
+            resBox.style.background = 'var(--tint-green-bg)';
+            resBox.style.border = '1px solid var(--tint-green-bd)';
+            resBox.style.color = 'var(--gcp-green)';
+            resBox.textContent = lines.join('\n');
+          }
+          showToast('ok', `Published /${s.name || s.id} to Google Cloud`);
+          renderAll();
+        } catch (err) {
+          if (resBox) {
+            resBox.style.background = 'var(--tint-red-bg)';
+            resBox.style.border = '1px solid var(--tint-red-bd)';
+            resBox.style.color = 'var(--gcp-red)';
+            resBox.textContent = `Publish failed: ${err.message}`;
+          }
+          showToast('err', `Cloud publish failed: ${err.message}`);
+        } finally {
+          if (btn) { btn.disabled = false; btn.textContent = '☁️ Publish / Update Now'; }
+        }
+      });
+
+      // Connect: GitHub Repo / Subfolder / URL
+      document.getElementById('form-conn-url')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const btn = document.getElementById('btn-submit-url');
+        const statusEl = document.getElementById('conn-status-msg');
+        if (btn) btn.disabled = true;
+        if (statusEl) statusEl.textContent = 'Scanning repository tree & hydrating all SKILL.md bundles…';
+        try {
+          const url = document.getElementById('conn-url-input').value.trim();
+          const limit = Number(document.getElementById('conn-url-limit')?.value || 100);
+          const mode = document.getElementById('conn-url-mode')?.value || 'merge';
+          const res = await fetch('/api/import/url', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url, limit }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          mergeSkillsIntoWorkspace(data.skills, mode);
+          showToast('ok', `Imported ${data.count} skill(s) from GitHub / URL`);
+          document.getElementById('dlg-sources')?.close();
+        } catch (err) {
+          showToast('err', `URL import failed: ${err.message}`);
           if (statusEl) statusEl.textContent = err.message;
         } finally {
           if (btn) btn.disabled = false;
@@ -2088,30 +3424,6 @@ PORTAL_JS = r"""
         document.getElementById('dlg-sources')?.close();
       });
 
-      // Connect: GitHub / HTTPS URL
-      document.getElementById('form-conn-url')?.addEventListener('submit', async (ev) => {
-        ev.preventDefault();
-        const btn = document.getElementById('btn-submit-url');
-        if (btn) btn.disabled = true;
-        try {
-          const url = document.getElementById('conn-url-input').value.trim();
-          const res = await fetch('/api/import/url', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-          mergeSkillsIntoWorkspace(data.skills, 'merge');
-          showToast('ok', `Imported ${data.count} skill(s) from URL`);
-          document.getElementById('dlg-sources')?.close();
-        } catch (err) {
-          showToast('err', `URL import failed: ${err.message}`);
-        } finally {
-          if (btn) btn.disabled = false;
-        }
-      });
-
       // Create New Skill Form
       document.getElementById('form-new-skill')?.addEventListener('submit', (ev) => {
         ev.preventDefault();
@@ -2129,6 +3441,9 @@ PORTAL_JS = r"""
           scan_state: 'STUDIO_DRAFT',
           source_type: 'local',
           source_label: 'Studio Draft',
+          sub_source: 'Studio Draft',
+          category: 'general',
+          category_label: 'General & Ops',
           metadata: { owner: 'enterprise-workflow', version: '1.0.0', workflow_mode: 'dag' },
           allowed_tools: [],
           trigger_type: built.trigger_type || 'manual',

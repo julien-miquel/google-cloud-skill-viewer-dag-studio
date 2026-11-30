@@ -35,10 +35,14 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from connectors import (  # noqa: E402
+    CATEGORY_LABELS,
+    classify_skill_category,
+    discover_gcp_sources,
     fetch_agent_registry_catalog,
     fetch_gemini_engine_attached_skills,
     import_skills_from_url,
     ingest_uploaded_payload,
+    publish_skill_to_gcp,
 )
 from dag_engine import (  # noqa: E402
     KEBAB_RE,
@@ -148,11 +152,103 @@ TOOL_PREFIXES = (
 )
 
 SUBSKILL_RE = re.compile(
-    r"(?:@([a-z0-9][a-z0-9-]{1,63})\b|"
+    r"(?:(?<![a-zA-Z0-9_.-])@([a-z0-9][a-z0-9-]{1,63})(?![a-zA-Z0-9_/-])|"
     r"\b([a-z0-9][a-z0-9-]{1,63})/SKILL\.md\b|"
     r"`(1p-skill-[a-z0-9<>_-]+)`|"
-    r"(?:skill|→|->)\s*`([a-z0-9]+(?:-[a-z0-9]+){2,})`)",
-    re.IGNORECASE,
+    r"(?:[Ss]kill|→|->)\s*`([a-z0-9]+(?:-[a-z0-9]+){2,})`)"
+)
+
+NON_SUBSKILL_AT_TOKENS = frozenset(
+    {
+        # CSS at-rules & Tailwind directives
+        "media",
+        "keyframes",
+        "layer",
+        "supports",
+        "property",
+        "starting-style",
+        "import",
+        "font-face",
+        "container",
+        "scope",
+        "page",
+        "charset",
+        "namespace",
+        "counter-style",
+        "font-palette-values",
+        "position-try",
+        "view-transition",
+        "custom-media",
+        "tailwind",
+        "apply",
+        "theme",
+        "utility",
+        "variant",
+        "plugin",
+        "source",
+        "config",
+        "reference",
+        # JSDoc / TypeScript / Python / Java / Swift lowercase compiler attributes & placeholders
+        "param",
+        "params",
+        "returns",
+        "return",
+        "deprecated",
+        "override",
+        "example",
+        "examples",
+        "todo",
+        "fixme",
+        "type",
+        "typedef",
+        "template",
+        "throws",
+        "see",
+        "link",
+        "since",
+        "author",
+        "version",
+        "default",
+        "readonly",
+        "internal",
+        "public",
+        "private",
+        "protected",
+        "staticmethod",
+        "classmethod",
+        "dataclass",
+        "abstractmethod",
+        "available",
+        "unchecked",
+        "inline",
+        "concurrent",
+        "specialized",
+        "escaping",
+        "autoclosure",
+        "discardableresult",
+        "objc",
+        "nonobjc",
+        "frozen",
+        "inlinable",
+        "usablefrominline",
+        "preconcurrency",
+        "unknown",
+        "main",
+        "implementation",
+        "diagnose",
+        "argument",
+        "foo",
+        "bar",
+        "baz",
+        "click",
+        "skill",
+        "user",
+        "team",
+        "here",
+        "channel",
+        "everyone",
+        "all",
+    }
 )
 
 PURE_PROHIBITION_START_RE = re.compile(
@@ -286,7 +382,10 @@ def extract_tools_and_subskills(text: str, declared_tools: set[str]) -> tuple[li
 
     subskills: list[str] = []
     for m in SUBSKILL_RE.finditer(text):
-        target = (m.group(1) or m.group(2) or m.group(3) or m.group(4) or "").lower()
+        at_token = m.group(1)
+        if at_token and at_token.lower() in NON_SUBSKILL_AT_TOKENS:
+            continue
+        target = (at_token or m.group(2) or m.group(3) or m.group(4) or "").lower()
         if target and target not in subskills:
             subskills.append(target)
 
@@ -890,16 +989,23 @@ def _build_skill_record(
     if not allowed_tools and isinstance(md_block.get("adk_additional_tools"), list):
         allowed_tools = [str(x) for x in md_block["adk_additional_tools"] if str(x).strip()]
 
+    resolved_name = display_name or str(meta.get("name") or slug)
+    resolved_desc = override_description if override_description is not None else str(meta.get("description") or "")
+    cat_key = classify_skill_category(slug, resolved_name, resolved_desc, wf.get("tools"))
+
     return {
         "id": slug,
         "urn": urn,
-        "name": display_name or str(meta.get("name") or slug),
-        "description": override_description if override_description is not None else str(meta.get("description") or ""),
+        "name": resolved_name,
+        "description": resolved_desc,
         "license": str(meta.get("license") or "Apache-2.0"),
         "state": state,
         "scan_state": scan_state,
         "source_type": source_type,
         "source_label": source_label,
+        "sub_source": source_label,
+        "category": cat_key,
+        "category_label": CATEGORY_LABELS.get(cat_key, "General & Ops"),
         "metadata": md_block,
         "allowed_tools": allowed_tools,
         "trigger_type": str(md_block.get("trigger_type") or "manual"),
@@ -1190,6 +1296,16 @@ class PortalHandler(BaseHTTPRequestHandler):
                     "iap_user": iap_user,
                 }
             )
+        elif path == "/api/sources/discover":
+            qs = urllib.parse.parse_qs(parsed.query)
+            project = (qs.get("project", [""])[0] or self.default_project or "").strip()
+            try:
+                info = discover_gcp_sources(project)
+                self._send_json(info, status=200)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": f"Discovery failed: {exc}"}, status=502)
         elif path == "/api/skills":
             self._send_json(self.catalog)
         elif path == "/api/graph":
@@ -1302,6 +1418,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                 payload = self._read_json_body()
                 src = str(payload.get("source") or "").strip().lower()
                 query = str(payload.get("query") or "").strip()
+                category = str(payload.get("category") or "").strip().lower()
+                publisher_filter = str(payload.get("publisher_filter") or "all").strip().lower()
                 limit = int(payload.get("limit") or 24)
                 project = str(payload.get("project") or self.default_project or "").strip()
                 location = str(payload.get("location") or self.default_location or "global").strip()
@@ -1311,7 +1429,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                     if not project:
                         raise ValueError("GCP Project ID is required for Agent Registry.")
                     scope = str(payload.get("scope") or "private").strip().lower()
-                    if scope not in ("private", "all"):
+                    if scope not in ("private", "gemini_enterprise", "google_cloud", "partner", "all"):
                         scope = "private"
                     res = fetch_agent_registry_catalog(
                         project=project,
@@ -1320,6 +1438,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                         parse_frontmatter=parse_frontmatter,
                         scope=scope,
                         query=query,
+                        category=category,
                         limit=limit,
                     )
                     self._send_json(res, status=200)
@@ -1337,10 +1456,12 @@ class PortalHandler(BaseHTTPRequestHandler):
                             build_record=_build_skill_record,
                             parse_frontmatter=parse_frontmatter,
                             query=query,
+                            category=category,
+                            publisher_filter=publisher_filter,
                             limit=limit,
                         )
                     else:
-                        if catalog_kind not in ("gemini_enterprise", "google_cloud", "all"):
+                        if catalog_kind not in ("gemini_enterprise", "google_cloud", "partner", "private", "all"):
                             catalog_kind = "gemini_enterprise"
                         res = fetch_agent_registry_catalog(
                             project=project,
@@ -1349,6 +1470,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                             parse_frontmatter=parse_frontmatter,
                             scope=catalog_kind,
                             query=query,
+                            category=category,
                             limit=limit,
                         )
                     self._send_json(res, status=200)
@@ -1362,6 +1484,8 @@ class PortalHandler(BaseHTTPRequestHandler):
                     if not target_path.is_dir():
                         raise ValueError(f"Directory not found on server: '{target_path}'")
                     skills = load_skills_from_directory(target_path, source_label=f"Local · {target_path.name}")
+                    if category and category != "all":
+                        skills = [s for s in skills if s.get("category") == category]
                     if query:
                         ql = query.lower()
                         skills = [
@@ -1381,11 +1505,73 @@ class PortalHandler(BaseHTTPRequestHandler):
                     return
 
                 raise ValueError(f"Unsupported connector source: '{src}' (expected agent_registry, skills_store, or local)")
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, status=403)
+                return
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=400)
                 return
             except Exception as exc:
                 self._send_json({"error": f"Connector error: {exc}"}, status=502)
+                return
+
+        if path == "/api/sources/publish":
+            try:
+                payload = self._read_json_body(max_bytes=12_000_000)
+                target = str(payload.get("target") or "agent_registry").strip().lower()
+                project = str(payload.get("project") or self.default_project or "").strip()
+                location = str(payload.get("location") or self.default_location or "global").strip()
+                engine_id = str(payload.get("engine_id") or self.default_engine_id or "global-gemini-enterprise").strip()
+                sharing_scope = str(payload.get("sharing_scope") or "ALL_USERS").strip().upper()
+                slug = str(payload.get("name") or payload.get("id") or "").strip().lower()
+                if not slug or len(slug) > 64 or not KEBAB_RE.match(slug):
+                    raise ValueError(f"Invalid skill identifier (kebab-case <= 64 required): '{slug}'")
+
+                # Strictly validate Acyclic DAG before pushing to Cloud
+                nodes = payload.get("nodes") or (payload.get("workflow") or {}).get("nodes") or []
+                edges = payload.get("edges") or (payload.get("workflow") or {}).get("edges") or []
+                if nodes:
+                    dag_chk = validate_dag_acyclic(nodes, edges)
+                    if not dag_chk["is_acyclic"]:
+                        cyc = " → ".join(dag_chk["cycles"][0]) if dag_chk["cycles"] else "cycle"
+                        self._send_json(
+                            {"error": f"Blocked publish: skill DAG contains a cycle ({cyc}). Resolve before publishing."},
+                            status=422,
+                        )
+                        return
+
+                raw_md = str(payload.get("full_skill_md") or "").strip()
+                if not raw_md:
+                    raw_md = serialize_workflow_to_skill_md(payload)
+                meta, _, _ = parse_frontmatter(raw_md)
+                desc = str(payload.get("description") or meta.get("description") or f"Skill {slug}").strip()[:1024]
+                zbytes = build_skill_zip_bytes(
+                    slug=slug,
+                    skill_md_text=raw_md,
+                    extra_files=payload.get("extra_files") or [],
+                )
+                pub_res = publish_skill_to_gcp(
+                    target=target,
+                    project=project,
+                    location=location,
+                    slug=slug,
+                    description=desc,
+                    skill_md_text=raw_md,
+                    zip_bytes=zbytes,
+                    engine_id=engine_id,
+                    sharing_scope=sharing_scope,
+                    existing_registry_resource=str(payload.get("registry_resource") or ""),
+                )
+                self._send_json({"status": "published", "result": pub_res}, status=200)
+                return
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, status=403)
+                return
+            except Exception as exc:
+                self._send_json({"error": f"Publish failed: {exc}"}, status=502)
                 return
 
         if path == "/api/import/upload":
@@ -1411,7 +1597,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 url = str(payload.get("url") or "").strip()
                 if not url:
                     raise ValueError("Provide a valid `https://` GitHub, raw `SKILL.md`, or `.zip` URL.")
-                limit = int(payload.get("limit") or 12)
+                limit = int(payload.get("limit") or 100)
                 skills = import_skills_from_url(
                     raw_url=url,
                     build_record=_build_skill_record,

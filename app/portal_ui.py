@@ -1,14 +1,15 @@
-"""Zero-CDN interactive HTML portal renderer for Google Cloud Skill Viewer & Acyclic DAG Workflow Studio.
+"""Zero-CDN interactive HTML portal renderer for Google Cloud Skill Viewer & Acyclic DAG Workflow Studio v3.
 
 Renders a single self-contained English HTML page (strict CSP / `about:srcdoc` safe, zero external CDN scripts)
 combining:
-  - Enterprise Top Command Bar with Google Cloud IAP identity indicator & Light/Dark mode toggle
-  - Multi-Source Connector Hub (Google Cloud Agent Registry, Gemini Enterprise & Google Cloud Skills Store,
-    Local Directory / Browser Folder Picker, Drag-and-Drop `.zip`/`SKILL.md` Upload, GitHub / HTTPS URL)
-  - Read-only Skill Explorer (Wave-layered SVG Acyclic DAG, Tools & Compliance, Dependency Graph, Mermaid, SKILL.md)
-  - Visual Acyclic DAG Workflow Studio (Fan-Out / Fan-In, Live Cycle Guard, Pro-Code Sync, Undo/Redo)
-  - Interactive Wave-by-Wave Dry-Run Simulator (Branch Selection + Transparent Human Validation Gate)
-  - Pure-JS PKZIP bundle exporter + local server persistence API integration
+  - Frosted Enterprise Top Command Bar with Google Cloud IAP identity indicator & Light/Dark mode toggle
+  - Multi-Source Connector Hub with live GCP Locations & Discovery Engine discovery, rich sub-filters,
+    and full recursive GitHub repo/folder import
+  - Cloud Publish / Update modal pushing edits directly back to Agent Registry (new revision .zip)
+    and/or Gemini Enterprise Skills Store (`skillAgentDefinition`)
+  - Sidebar with Source Pills + Sub-Source / Domain Category / DAG Trait sub-filters
+  - Interactive Acyclic DAG Flow (10%-200% zoom HUD + Fit + Wheel zoom), Visual DAG Studio,
+    Clustered Interactive Dependency Graph, Live Zero-CDN Mermaid Graph Compiler, and Pro-Code SKILL.md
 """
 
 from __future__ import annotations
@@ -73,11 +74,11 @@ _HTML_SHELL = r"""<!DOCTYPE html>
   <style>__PORTAL_CSS__</style>
 </head>
 <body>
-  <!-- Enterprise Top Command Bar -->
+  <!-- Frosted Enterprise Top Command Bar -->
   <header class="topbar">
     <div class="topbar-left">
       <div class="brand-mark" aria-hidden="true">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
           <circle cx="5" cy="12" r="3" fill="#4285F4"/>
           <circle cx="19" cy="6" r="3" fill="#34A853"/>
           <circle cx="19" cy="18" r="3" fill="#FBBC04"/>
@@ -101,6 +102,7 @@ _HTML_SHELL = r"""<!DOCTYPE html>
 
     <div class="topbar-right">
       <button type="button" class="btn-secondary btn-sm" id="btn-connect-sources">⚡ Connect Sources</button>
+      <button type="button" class="btn-secondary btn-sm" id="btn-quick-github">🔗 GitHub Repo</button>
       <button type="button" class="btn-secondary btn-sm" id="btn-quick-upload">📥 Upload</button>
       <button type="button" class="btn-action btn-sm" id="btn-new-skill">+ New DAG</button>
       <button type="button" class="btn-ghost btn-sm" id="btn-theme-toggle" aria-label="Toggle color theme" title="Switch Light / Dark mode">
@@ -115,9 +117,11 @@ _HTML_SHELL = r"""<!DOCTYPE html>
   <div class="shell">
     <aside aria-label="Skill Catalog">
       <div class="search-box">
-        <input type="search" id="search-input" aria-label="Filter skills" placeholder="Filter by skill name, tool, source…">
+        <input type="search" id="search-input" aria-label="Filter skills" placeholder="Search skills, tools, descriptions…">
       </div>
       <div class="source-chips" id="source-chips" role="group" aria-label="Filter by source"></div>
+      <div class="subfilter-bar" id="sidebar-subfilters" aria-label="Sub-filters for Skills Store and Agent Registry"></div>
+      <div class="filter-count-row" id="sidebar-count"></div>
       <div class="skill-list" id="skill-list"></div>
     </aside>
 
@@ -127,7 +131,7 @@ _HTML_SHELL = r"""<!DOCTYPE html>
   <!-- Global Drag & Drop Overlay -->
   <div class="global-drop-overlay" id="global-drop-overlay" aria-hidden="true">
     <div class="global-drop-box">
-      <div style="font-size:36px;">📦</div>
+      <div style="font-size:34px;">📦</div>
       <h2>Drop Agent Skill Bundle Here</h2>
       <p>Supports Agent Registry <code>.zip</code> archives and <code>SKILL.md</code> files — instant Acyclic DAG compilation.</p>
     </div>
@@ -145,19 +149,22 @@ _HTML_SHELL = r"""<!DOCTYPE html>
     <div class="dlg-body">
       <div class="conn-tabs" role="tablist" aria-label="Skill source connectors">
         <button type="button" class="conn-tab active" data-conn-tab="agent_registry">☁️ Agent Registry</button>
-        <button type="button" class="conn-tab" data-conn-tab="skills_store">🏪 Skills Store</button>
+        <button type="button" class="conn-tab" data-conn-tab="skills_store">🏪 Skills Store &amp; GE</button>
+        <button type="button" class="conn-tab" data-conn-tab="github">🔗 GitHub Repo / URL</button>
         <button type="button" class="conn-tab" data-conn-tab="local">📁 Local / Folder</button>
         <button type="button" class="conn-tab" data-conn-tab="upload">📤 Upload (.zip / .md)</button>
-        <button type="button" class="conn-tab" data-conn-tab="github">🔗 GitHub / URL</button>
       </div>
 
       <div id="conn-status-msg" style="font-size:12px;color:var(--gcp-blue);font-weight:600;margin-bottom:10px;"></div>
 
       <!-- Tab 1: Google Cloud Agent Registry -->
       <div class="conn-panel active" data-conn-panel="agent_registry">
-        <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-muted);line-height:1.5;">
-          Connect directly to <strong>Google Cloud Agent Registry</strong> (<code>agentregistry.googleapis.com/v1alpha</code>) via Application Default Credentials to inspect governed enterprise skills and active revision ZIPs.
-        </p>
+        <div class="discover-strip">
+          <div class="discover-counts" id="discover-summary-ar">
+            <span>Discover available GCP locations, Gemini Enterprise engines &amp; catalog counts.</span>
+          </div>
+          <button type="button" class="btn-secondary btn-xs" id="btn-discover-ar">🔍 Load Available Locations</button>
+        </div>
         <form id="form-conn-ar">
           <div class="form-grid-2">
             <div class="field">
@@ -165,34 +172,59 @@ _HTML_SHELL = r"""<!DOCTYPE html>
               <input type="text" id="conn-ar-project" required placeholder="e.g. sobi-1">
             </div>
             <div class="field">
-              <label for="conn-ar-location">Location</label>
-              <input type="text" id="conn-ar-location" value="global" required>
+              <label for="conn-ar-location">Agent Registry Location</label>
+              <select id="conn-ar-location">
+                <option value="global" selected>global</option>
+                <option value="eu">eu</option>
+                <option value="us">us</option>
+                <option value="europe-west9">europe-west9</option>
+                <option value="europe-west1">europe-west1</option>
+                <option value="us-central1">us-central1</option>
+              </select>
             </div>
           </div>
-          <div class="form-grid-2">
+          <div class="form-grid-3">
             <div class="field">
-              <label for="conn-ar-scope">Registry Scope</label>
+              <label for="conn-ar-scope">Publisher / Scope Sub-Filter</label>
               <select id="conn-ar-scope">
-                <option value="private" selected>Private Enterprise Skills (Org-Owned)</option>
-                <option value="all">All Registry Skills (Private + Publishers)</option>
+                <option value="private" selected>Private Enterprise (Org)</option>
+                <option value="gemini_enterprise">Gemini Enterprise Store</option>
+                <option value="google_cloud">Google Cloud Official</option>
+                <option value="all">All Registry Publishers</option>
               </select>
             </div>
             <div class="field">
-              <label for="conn-ar-mode">Workspace Load Mode</label>
+              <label for="conn-ar-category">Domain Category Sub-Filter</label>
+              <select id="conn-ar-category">
+                <option value="all" selected>All Categories</option>
+                <option value="bigquery">BigQuery &amp; Data</option>
+                <option value="cloud-run">Cloud Run &amp; Infra</option>
+                <option value="vertex-ai">Vertex AI &amp; Agents</option>
+                <option value="marketing">Marketing &amp; Growth</option>
+                <option value="finance">Finance &amp; ERP</option>
+                <option value="security">Security &amp; Governance</option>
+                <option value="workspace">Google Workspace</option>
+                <option value="design-ui">Design &amp; Motion UI</option>
+                <option value="science">Life Sciences</option>
+                <option value="general">General &amp; Ops</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="conn-ar-mode">Load Mode</label>
               <select id="conn-ar-mode">
-                <option value="merge" selected>Merge into current workspace</option>
-                <option value="replace">Replace current workspace</option>
+                <option value="merge" selected>Merge into workspace</option>
+                <option value="replace">Replace workspace</option>
               </select>
             </div>
           </div>
           <div class="form-grid-2">
             <div class="field">
-              <label for="conn-ar-query">Keyword Filter (optional)</label>
+              <label for="conn-ar-query">Keyword Sub-Filter (optional)</label>
               <input type="text" id="conn-ar-query" placeholder="e.g. marketing, sap, finance…">
             </div>
             <div class="field">
               <label for="conn-ar-limit">Max Skills to Hydrate</label>
-              <input type="number" id="conn-ar-limit" value="16" min="1" max="80">
+              <input type="number" id="conn-ar-limit" value="24" min="1" max="100">
             </div>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
@@ -204,49 +236,93 @@ _HTML_SHELL = r"""<!DOCTYPE html>
 
       <!-- Tab 2: Gemini Enterprise & Google Cloud Skills Store -->
       <div class="conn-panel" data-conn-panel="skills_store">
-        <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-muted);line-height:1.5;">
-          Browse official curated catalogs from the <strong>Gemini Enterprise Skills Store</strong>, <strong>Google Cloud Skills Store</strong>, or inspect skills currently bound to a live Gemini Enterprise engine.
-        </p>
+        <div class="discover-strip">
+          <div class="discover-counts" id="discover-summary-store">
+            <span>Auto-detect available locations (<code>global</code>, <code>eu</code>, <code>us</code>) &amp; live Gemini Enterprise engines.</span>
+          </div>
+          <button type="button" class="btn-secondary btn-xs" id="btn-discover-store">🔍 Load Locations &amp; Engines</button>
+        </div>
         <div class="store-card-grid">
           <div class="store-card selected" data-store-cat="gemini_enterprise">
             <strong>Gemini Enterprise Store</strong>
-            <p>Official business &amp; workflow skills (`discoveryengine` publisher).</p>
+            <p>Curated business &amp; workflow skills (<code>discoveryengine</code>).</p>
           </div>
           <div class="store-card" data-store-cat="google_cloud">
             <strong>Google Cloud Official</strong>
-            <p>First-party GCP architecture, BigQuery &amp; Cloud Run skills.</p>
+            <p>First-party GCP BigQuery, Cloud Run &amp; Vertex skills.</p>
           </div>
           <div class="store-card" data-store-cat="gemini_engine">
             <strong>Live GE Engine Skills</strong>
-            <p>Skills attached directly to a Discovery Engine Assistant.</p>
+            <p>Skills attached to a specific Discovery Engine app.</p>
           </div>
         </div>
         <form id="form-conn-store">
-          <div class="form-grid-2">
+          <div class="form-grid-3">
             <div class="field">
               <label for="conn-store-project">GCP Project ID</label>
               <input type="text" id="conn-store-project" required placeholder="e.g. sobi-1">
             </div>
+            <div class="field">
+              <label for="conn-store-location">Location</label>
+              <select id="conn-store-location">
+                <option value="global" selected>global</option>
+                <option value="eu">eu</option>
+                <option value="us">us</option>
+              </select>
+            </div>
             <div class="field" id="conn-store-engine-wrap" style="display:none;">
-              <label for="conn-store-engine">Gemini Enterprise Engine ID</label>
-              <input type="text" id="conn-store-engine" value="global-gemini-enterprise">
+              <label for="conn-store-engine">Gemini Enterprise Engine</label>
+              <select id="conn-store-engine">
+                <option value="global-gemini-enterprise" selected>global-gemini-enterprise (global)</option>
+              </select>
+            </div>
+            <div class="field" id="conn-store-pub-wrap">
+              <label for="conn-store-pub">Sub-Catalog / Publisher</label>
+              <select id="conn-store-pub">
+                <option value="all" selected>All in Selected Store</option>
+                <option value="private">Private Org Only</option>
+                <option value="gemini_enterprise">Gemini Enterprise Publisher</option>
+                <option value="google_cloud">Google Cloud Publisher</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid-3">
+            <div class="field">
+              <label for="conn-store-category">Domain Category Sub-Filter</label>
+              <select id="conn-store-category">
+                <option value="all" selected>All Categories</option>
+                <option value="bigquery">BigQuery &amp; Data</option>
+                <option value="cloud-run">Cloud Run &amp; Infra</option>
+                <option value="vertex-ai">Vertex AI &amp; Agents</option>
+                <option value="marketing">Marketing &amp; Growth</option>
+                <option value="finance">Finance &amp; ERP</option>
+                <option value="security">Security &amp; Governance</option>
+                <option value="workspace">Google Workspace</option>
+                <option value="design-ui">Design &amp; Motion UI</option>
+                <option value="science">Life Sciences</option>
+                <option value="general">General &amp; Ops</option>
+              </select>
             </div>
             <div class="field">
-              <label for="conn-store-mode">Workspace Load Mode</label>
+              <label for="conn-store-query">Keyword Sub-Filter</label>
+              <input type="text" id="conn-store-query" placeholder="e.g. bigquery, trading, cloud-run…">
+            </div>
+            <div class="field">
+              <label for="conn-store-mode">Load Mode</label>
               <select id="conn-store-mode">
-                <option value="merge" selected>Merge into current workspace</option>
-                <option value="replace">Replace current workspace</option>
+                <option value="merge" selected>Merge into workspace</option>
+                <option value="replace">Replace workspace</option>
               </select>
             </div>
           </div>
           <div class="form-grid-2">
             <div class="field">
-              <label for="conn-store-query">Search Store Catalog (optional)</label>
-              <input type="text" id="conn-store-query" placeholder="e.g. bigquery, prior-auth, cloud-run…">
-            </div>
-            <div class="field">
               <label for="conn-store-limit">Max Skills to Load</label>
-              <input type="number" id="conn-store-limit" value="16" min="1" max="80">
+              <input type="number" id="conn-store-limit" value="24" min="1" max="100">
+            </div>
+            <div class="field" id="conn-store-custom-engine-wrap" style="display:none;">
+              <label for="conn-store-engine-custom">Or Custom Engine ID Override</label>
+              <input type="text" id="conn-store-engine-custom" placeholder="Leave blank to use dropdown above">
             </div>
           </div>
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
@@ -256,14 +332,48 @@ _HTML_SHELL = r"""<!DOCTYPE html>
         </form>
       </div>
 
-      <!-- Tab 3: Local Directory / Browser Folder Picker -->
+      <!-- Tab 3: GitHub Repository / Folder / File / ZIP URL -->
+      <div class="conn-panel" data-conn-panel="github">
+        <p style="margin:0 0 10px;font-size:12px;color:var(--text-muted);line-height:1.5;">
+          Load <strong>ALL skills recursively</strong> from any public GitHub repository, subfolder (<code>/tree/&lt;branch&gt;/&lt;folder&gt;</code>), single <code>SKILL.md</code> file, or remote <code>.zip</code> archive — including companion files (<code>RECIPES.md</code>, <code>scripts/</code>).
+        </p>
+        <form id="form-conn-url">
+          <div class="field">
+            <label for="conn-url-input">GitHub Repository, Subfolder, or Public HTTPS URL</label>
+            <input type="url" id="conn-url-input" required placeholder="https://github.com/emilkowalski/skills/tree/main/skills">
+            <div class="preset-row">
+              <button type="button" class="preset-btn" data-url-preset="https://github.com/emilkowalski/skills/tree/main/skills">✨ emilkowalski/skills (20 skills)</button>
+              <button type="button" class="preset-btn" data-url-preset="https://github.com/julien-miquel/google-cloud-skill-viewer-dag-studio/tree/main/examples">🚀 Flagship Acyclic DAG Examples</button>
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="field">
+              <label for="conn-url-limit">Max Skills to Load (Recursive)</label>
+              <input type="number" id="conn-url-limit" value="100" min="1" max="200">
+            </div>
+            <div class="field">
+              <label for="conn-url-mode">Workspace Load Mode</label>
+              <select id="conn-url-mode">
+                <option value="merge" selected>Merge into workspace</option>
+                <option value="replace">Replace workspace</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button type="button" class="btn-secondary" data-close-dialog="dlg-sources">Cancel</button>
+            <button type="submit" class="btn-action" id="btn-submit-url">Import All Skills from GitHub / URL</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- Tab 4: Local Directory / Browser Folder Picker -->
       <div class="conn-panel" data-conn-panel="local">
         <div class="field">
           <label for="browser-folder-input">Import Local Folder from Your Computer (Works on Cloud Run &amp; Local)</label>
           <span class="hint">Select any local <code>skills/</code> folder containing one or more <code>&lt;slug&gt;/SKILL.md</code> directories, scripts, and references.</span>
           <input type="file" id="browser-folder-input" webkitdirectory directory multiple>
         </div>
-        <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;">
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0;">
         <form id="form-conn-local">
           <div class="form-grid-2">
             <div class="field">
@@ -285,21 +395,21 @@ _HTML_SHELL = r"""<!DOCTYPE html>
         </form>
       </div>
 
-      <!-- Tab 4: Upload (.zip / SKILL.md / Paste) -->
+      <!-- Tab 5: Upload (.zip / SKILL.md / Paste) -->
       <div class="conn-panel" data-conn-panel="upload">
         <div class="dropzone" id="upload-dropzone">
-          <div style="font-size:28px;margin-bottom:6px;">📦</div>
-          <div class="dropzone-title">Drop `.zip` Agent Registry Bundles or `SKILL.md` Files</div>
+          <div style="font-size:26px;margin-bottom:5px;">📦</div>
+          <div class="dropzone-title">Drop <code>.zip</code> Agent Registry Bundles or <code>SKILL.md</code> Files</div>
           <div class="dropzone-sub">or click here to browse files from your device</div>
           <input type="file" id="upload-file-input" accept=".zip,.md,.txt,application/zip,text/markdown" multiple style="display:none;">
         </div>
         <form id="form-upload-md">
           <div class="field">
-            <label for="upload-raw-md">Or Paste Raw `SKILL.md` Content</label>
+            <label for="upload-raw-md">Or Paste Raw <code>SKILL.md</code> Content</label>
             <textarea
               id="upload-raw-md"
               required
-              style="min-height:160px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;"
+              style="min-height:150px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;"
               placeholder="---&#10;name: custom-dag-skill&#10;description: &quot;Acyclic DAG skill workflow...&quot;&#10;---&#10;&#10;## 1. Parallel Phase&#10;- **[SPLIT1]** `(type: parallel | after: TRIG)` Split workflow"
             ></textarea>
           </div>
@@ -309,24 +419,71 @@ _HTML_SHELL = r"""<!DOCTYPE html>
           </div>
         </form>
       </div>
-
-      <!-- Tab 5: GitHub / HTTPS URL -->
-      <div class="conn-panel" data-conn-panel="github">
-        <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-muted);line-height:1.5;">
-          Import skills directly from any public GitHub file (<code>blob</code>), GitHub repository directory (<code>tree</code>), raw <code>SKILL.md</code> URL, or remote <code>.zip</code> archive.
-        </p>
-        <form id="form-conn-url">
-          <div class="field">
-            <label for="conn-url-input">GitHub or Public HTTPS URL</label>
-            <input type="url" id="conn-url-input" required placeholder="https://github.com/org/repo/blob/main/skills/my-skill/SKILL.md">
-          </div>
-          <div style="display:flex;justify-content:flex-end;gap:8px;">
-            <button type="button" class="btn-secondary" data-close-dialog="dlg-sources">Cancel</button>
-            <button type="submit" class="btn-action" id="btn-submit-url">Import from URL</button>
-          </div>
-        </form>
-      </div>
     </div>
+  </dialog>
+
+  <!-- Native Modal Dialog: Publish / Update Skill in Agent Registry or Skills Store -->
+  <dialog id="dlg-publish" closedby="any" aria-labelledby="dlg-publish-title">
+    <div class="dlg-head">
+      <h1 id="dlg-publish-title">Publish / Update Skill in Google Cloud</h1>
+      <button type="button" class="dlg-close" data-close-dialog="dlg-publish" aria-label="Close modal">✕</button>
+    </div>
+    <form id="form-publish-skill">
+      <div class="dlg-body">
+        <div id="pub-preflight-bar" class="discover-strip"></div>
+
+        <label style="display:block;font-size:11.5px;font-weight:600;margin-bottom:6px;">Cloud Publish Target</label>
+        <div class="store-card-grid">
+          <div class="store-card selected" data-pub-target="agent_registry">
+            <strong>☁️ Agent Registry</strong>
+            <p>Creates skill or uploads new immutable <code>.zip</code> revision.</p>
+          </div>
+          <div class="store-card" data-pub-target="skills_store">
+            <strong>🏪 Gemini Enterprise Store</strong>
+            <p>Creates/updates live <code>skillAgentDefinition</code> on Engine.</p>
+          </div>
+          <div class="store-card" data-pub-target="both">
+            <strong>⚡ Dual-Plane Sync (Both)</strong>
+            <p>Publishes to Agent Registry <code>.zip</code> AND GE Skills Store.</p>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="pub-project">GCP Project ID</label>
+            <input type="text" id="pub-project" required placeholder="sobi-1">
+          </div>
+          <div class="field">
+            <label for="pub-location">Location</label>
+            <select id="pub-location">
+              <option value="global" selected>global</option>
+              <option value="eu">eu</option>
+              <option value="us">us</option>
+            </select>
+          </div>
+          <div class="field" id="pub-engine-wrap" style="display:none;">
+            <label for="pub-engine">Gemini Enterprise Engine</label>
+            <select id="pub-engine">
+              <option value="global-gemini-enterprise" selected>global-gemini-enterprise (global)</option>
+            </select>
+          </div>
+          <div class="field" id="pub-scope-wrap" style="display:none;">
+            <label for="pub-scope">GE Sharing Scope</label>
+            <select id="pub-scope">
+              <option value="ALL_USERS" selected>ALL_USERS (Org-wide)</option>
+              <option value="PRIVATE">PRIVATE (Owner only)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="pub-result-box" style="display:none;padding:10px 12px;border-radius:9px;font-size:12px;line-height:1.5;margin-top:4px;"></div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" class="btn-secondary btn-sm" id="btn-discover-pub">🔍 Refresh Locations</button>
+        <button type="button" class="btn-secondary" data-close-dialog="dlg-publish">Cancel</button>
+        <button type="submit" class="btn-cloud" id="btn-submit-publish">☁️ Publish / Update Now</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- Native Modal Dialog: Create New Acyclic DAG Skill -->
@@ -386,7 +543,7 @@ _HTML_SHELL = r"""<!DOCTYPE html>
     </div>
     <form method="dialog">
       <div class="dlg-body">
-        <p id="delete-confirm-text" style="margin:0;font-size:13.5px;line-height:1.55;color:var(--text-muted);"></p>
+        <p id="delete-confirm-text" style="margin:0;font-size:13px;line-height:1.55;color:var(--text-muted);"></p>
       </div>
       <div class="dlg-foot">
         <button type="submit" value="cancel" class="btn-secondary" autofocus>Cancel</button>
