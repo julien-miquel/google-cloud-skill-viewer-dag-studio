@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.git/
+video_studio/
+assets/
+tests/
+*.mp4
+*.mov
+*.png
+*.jpg

@@ -1,0 +1,27 @@
+name: CI — Unit Tests, Agent Registry Audit & JS Syntax Check
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install Python dependencies
+        run: pip install -r app/requirements.txt
+      - name: Run Hermetic Unit Tests (including Node.js inline JS check)
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Audit Example Skills (agentskills.io + Acyclic DAG)
+        run: python3 app/app.py check --skills-dir examples
+      - name: Smoke Test Zero-CDN Standalone HTML Export
+        run: python3 app/app.py export --skills-dir examples --out /tmp/portal_smoke.html && test -s /tmp/portal_smoke.html
